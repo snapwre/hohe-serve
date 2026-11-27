@@ -43,3 +43,23 @@ the instance profile could **read** the model bucket but not
 write to it, so the box's attempt to upload its results failed silently and the
 numbers above were recovered from the EC2 console log. Either read them from
 the console again or add a write grant first.
+
+## Translation loop guards (28 Nov 2026)
+
+chrF++ on the first 200 lines of test2000, beam 4, CTranslate2 int8, c7i.xlarge.
+`base` is the old setting (no guard, cap 2.5x + 20).
+
+| setting | en->am | am->en |
+|---|---|---|
+| base | 65.50 | 62.96 |
+| no_repeat 3 | 64.71 | 62.98 |
+| no_repeat 4 | 64.87 | 63.04 |
+| rep_penalty 1.1 | 65.52 | 64.05 |
+| rep_penalty 1.2 | 64.36 | 63.51 |
+| no_repeat 4 + rep 1.1 | 64.89 | 63.70 |
+| no_repeat 4 + cap 2.0x+10 | 64.87 | 63.04 |
+
+flores devtest (200 lines), en->am only (run cut short): base 40.40, no_repeat 3
+40.15, no_repeat 4 40.23, rep 1.1 39.66, rep 1.2 38.73. am->en on flores not run.
+Chosen: am->en no_repeat 4 + rep 1.1 + cap 2.0x+10 (+0.7); en->am unguarded
+(any guard cost 0.2 to 0.8) with the repeat collapse in mtfix.py afterwards.

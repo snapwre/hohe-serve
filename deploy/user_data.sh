@@ -11,6 +11,10 @@
 exec > >(tee -a /var/log/hohe.log) 2>&1
 set -x
 BUCKET=@@BUCKET@@
+# The weights may live in a different bucket from the code: the release bucket
+# when a channel is deployed, the work bucket when a literal prefix is. ffmpeg
+# and serve.py always come from BUCKET.
+MODEL_BUCKET=@@MODEL_BUCKET@@
 MODEL_PREFIX=@@MODEL_PREFIX@@
 CODE_KEY=@@CODE_KEY@@
 
@@ -25,14 +29,42 @@ python3.11 -m venv /opt/hohe && . /opt/hohe/bin/activate
 pip install -q --upgrade pip
 pip install -q torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 pip install -q "numpy<2" "transformers==4.57.6" fastapi==0.115.6 "uvicorn[standard]==0.34.0" \
-    python-multipart==0.0.20 soundfile==0.13.1
+    python-multipart==0.0.20 soundfile==0.13.1 ctranslate2 tokenizers
 
 mkdir -p /model /opt/hohe/app
 for f in model.safetensors config.json preprocessor_config.json tokenizer_config.json \
          vocab.json special_tokens_map.json added_tokens.json; do
-  aws s3 cp "s3://$BUCKET/$MODEL_PREFIX/$f" /model/ || exit 1
+  aws s3 cp "s3://$MODEL_BUCKET/$MODEL_PREFIX/$f" /model/ || exit 1
 done
 aws s3 cp "s3://$BUCKET/$CODE_KEY" /opt/hohe/app/serve.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/mtfix.py" /opt/hohe/app/mtfix.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/sensitive.py" /opt/hohe/app/sensitive.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized.py" /opt/hohe/app/romanized.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized_en.txt" /opt/hohe/app/romanized_en.txt || exit 1
+# Translation is optional: with no prefix the machine serves ASR only.
+TRANSLATE_PREFIX=@@TRANSLATE_PREFIX@@
+TRANSLATE_ENV=""
+if [ -n "$TRANSLATE_PREFIX" ]; then
+  mkdir -p /translate-model
+  aws s3 sync "s3://$BUCKET/$TRANSLATE_PREFIX" /translate-model --only-show-errors || exit 1
+  TRANSLATE_ENV="Environment=TRANSLATE_DIR=/translate-model
+Environment=TRANSLATE_DEVICE=@@TRANSLATE_DEVICE@@
+Environment=TRANSLATE_COMPUTE_TYPE=@@TRANSLATE_COMPUTE_TYPE@@
+Environment=\"TRANSLATE_MODEL_NAME=@@TRANSLATE_NAME@@\""
+fi
+
+# Romanized Amharic converter, optional like translation. Shares the translation
+# threads; small (about 300 MB int8).
+TRANSLIT_PREFIX=@@TRANSLIT_PREFIX@@
+TRANSLIT_ENV=""
+if [ -n "$TRANSLIT_PREFIX" ]; then
+  mkdir -p /translit-model
+  if aws s3 sync "s3://$BUCKET/$TRANSLIT_PREFIX" /translit-model --only-show-errors; then
+    TRANSLIT_ENV="Environment=TRANSLIT_DIR=/translit-model
+Environment=TRANSLIT_THREADS=2
+Environment=\"TRANSLIT_MODEL_NAME=@@TRANSLIT_NAME@@\""
+  fi
+fi
 
 # The secret is read at boot from SSM, so it is never in this file and never on
 # disk in plain form beyond the unit's environment.
@@ -49,6 +81,8 @@ Environment=PORT=8080
 Environment=ASR_SECRET=$SECRET
 Environment=OMP_NUM_THREADS=@@THREADS@@
 Environment=MKL_NUM_THREADS=@@THREADS@@
+$TRANSLATE_ENV
+$TRANSLIT_ENV
 ExecStart=/opt/hohe/bin/python /opt/hohe/app/serve.py
 Restart=always
 RestartSec=5

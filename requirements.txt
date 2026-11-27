@@ -8,3 +8,5 @@ uvicorn[standard]==0.34.0
 python-multipart==0.0.20
 soundfile==0.13.1
 boto3==1.35.99
+ctranslate2>=4.5
+tokenizers

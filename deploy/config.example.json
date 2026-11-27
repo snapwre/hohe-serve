@@ -10,9 +10,17 @@
   "client_security_group": "sg-xxxxxxxx",
   "instance_profile": "a-profile-that-can-read-your-bucket-and-ssm",
   "bucket": "your-bucket",
-  "model_prefix": "asr/v0.3",
+  "_comment_model": "Two ways to say which weights to serve. Prefer the channel: set model_bucket, model and channel, and the deploy resolves the channel to a version and pins it. Use model_prefix only for a literal path in `bucket`, for a model that has not been published to the release bucket yet. Set one or the other, not both.",
+  "model_bucket": "your-release-bucket",
+  "model": "asr/hohe-asr",
+  "channel": "prod",
+  "model_prefix": null,
+  "translate_prefix": "mt/translate-v01/ct2-int8",
+  "translate_device": "cpu",
+  "translate_compute_type": "int8",
   "code_key": "hohe/serve.py",
   "secret_param": "/hohe/asr-secret",
   "name": "hohe-asr",
-  "port": 8080
+  "port": 8080,
+  "translit_prefix": "translit/v0.1/model/ct2-int8"
 }

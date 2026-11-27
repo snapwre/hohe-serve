@@ -55,8 +55,40 @@ VPC, SUBNETS = CFG["vpc"], CFG["subnets"]
 CLIENT_SG = CFG["client_security_group"]
 PROFILE_NAME = CFG["instance_profile"]
 BUCKET = CFG["bucket"]
-MODEL_PREFIX = CFG.get("model_prefix", "asr/v0.3")
+
+#: Where the weights come from, in one of two ways.
+#:
+#: The forward way is a CHANNEL. Set `model_bucket`, `model` and `channel` and
+#: the deploy asks the release bucket which version that channel points at, then
+#: pins the answer into the launch template. `channel.py` in models-bucket/ is
+#: what moves a channel.
+#:
+#: The other way is `model_prefix`, a literal path in `bucket`. That is how this
+#: has always worked and it still does, because the model in production today
+#: lives in the work bucket and has never been published to the release bucket.
+#: Once it is, this config moves to the channel above and the prefix goes away.
+#:
+#: Resolved HERE, at deploy time, and never on the instance. See the note in
+#: channel.py: an instance that resolved a channel at boot would come up on a
+#: different model than its siblings after a promotion, and the group would
+#: serve two models with no way to tell which answered a given request.
+MODEL_BUCKET = CFG.get("model_bucket")
+MODEL = CFG.get("model")
+CHANNEL = CFG.get("channel")
+MODEL_PREFIX = CFG.get("model_prefix")
 CODE_KEY = CFG.get("code_key", "hohe/serve.py")
+#: Optional translation model, a CTranslate2 folder at this prefix in `bucket`
+#: (the instance profile reads the work bucket, not the release bucket). Leave
+#: unset and the machines serve ASR only. Moving to a GPU later is these two
+#: settings plus a GPU instance type: translate_device "cuda" and
+#: translate_compute_type "float16", with the float16 build.
+TRANSLATE_PREFIX = CFG.get("translate_prefix", "")
+TRANSLATE_DEVICE = CFG.get("translate_device", "cpu")
+TRANSLATE_COMPUTE_TYPE = CFG.get("translate_compute_type", "float16" if TRANSLATE_DEVICE == "cuda" else "int8")
+TRANSLATE_NAME = CFG.get("translate_name", "hohe-translate v0.1")
+#: Optional romanized-Amharic converter (CTranslate2 ByT5), a folder at this prefix in `bucket`.
+TRANSLIT_PREFIX = CFG.get("translit_prefix", "")
+TRANSLIT_NAME = CFG.get("translit_name", "hohe-romanized v0.1")
 SECRET_PARAM = CFG.get("secret_param", "/hohe/asr-secret")
 NAME = CFG.get("name", "hohe-asr")
 PORT = int(CFG.get("port", 8080))
@@ -120,10 +152,50 @@ def secret() -> str:
     return value
 
 
+def resolve_model() -> tuple[str, str, str]:
+    """Which bucket and prefix this deploy will bake in, and a line to print.
+
+    Returns (bucket, prefix, description). Exits rather than guessing: a deploy
+    that silently fell back to a stale prefix because a channel file was
+    unreadable is how the wrong model ends up in production.
+    """
+    if CHANNEL:
+        if not (MODEL_BUCKET and MODEL):
+            sys.exit("config has `channel` but not `model_bucket` and `model`")
+        key = f"{MODEL}/channels/{CHANNEL}"
+        r = subprocess.run(
+            ["aws", "s3", "cp", f"s3://{MODEL_BUCKET}/{key}", "-",
+             "--region", REGION, "--profile", PROFILE],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            sys.exit(f"cannot read s3://{MODEL_BUCKET}/{key}\n{r.stderr.strip()}\n"
+                     f"set it with: python ../models-bucket/channel.py set {MODEL} {CHANNEL} <version>")
+        version = r.stdout.strip()
+        if not version:
+            sys.exit(f"s3://{MODEL_BUCKET}/{key} is empty; nothing is on the {CHANNEL} channel")
+        prefix = f"{MODEL}/{version}"
+        return MODEL_BUCKET, prefix, f"{MODEL} {version} (channel {CHANNEL})"
+
+    if not MODEL_PREFIX:
+        sys.exit("config needs either `channel` or `model_prefix`")
+    return BUCKET, MODEL_PREFIX, f"{MODEL_PREFIX} (literal prefix, not a channel)"
+
+
 def user_data() -> str:
+    model_bucket, model_prefix, described = resolve_model()
+    # Printed on every deploy on purpose: the one thing worth being certain of
+    # afterwards is which weights went out.
+    print(f"model: {described}")
+    print(f"       s3://{model_bucket}/{model_prefix}/")
     t = (HERE / "user_data.sh").read_text()
-    for k, v in {"@@BUCKET@@": BUCKET, "@@MODEL_PREFIX@@": MODEL_PREFIX, "@@CODE_KEY@@": CODE_KEY,
-                 "@@SECRET_PARAM@@": SECRET_PARAM, "@@THREADS@@": str(THREADS)}.items():
+    for k, v in {"@@BUCKET@@": BUCKET, "@@MODEL_BUCKET@@": model_bucket,
+                 "@@MODEL_PREFIX@@": model_prefix, "@@CODE_KEY@@": CODE_KEY,
+                 "@@SECRET_PARAM@@": SECRET_PARAM, "@@THREADS@@": str(THREADS),
+                 "@@TRANSLATE_PREFIX@@": TRANSLATE_PREFIX, "@@TRANSLATE_DEVICE@@": TRANSLATE_DEVICE,
+                 "@@TRANSLATE_COMPUTE_TYPE@@": TRANSLATE_COMPUTE_TYPE,
+                 "@@TRANSLATE_NAME@@": TRANSLATE_NAME,
+                 "@@TRANSLIT_PREFIX@@": TRANSLIT_PREFIX, "@@TRANSLIT_NAME@@": TRANSLIT_NAME}.items():
         t = t.replace(k, v)
     assert "@@" not in t, "unfilled placeholder in user_data.sh"
     return base64.b64encode(t.encode()).decode()
@@ -133,6 +205,13 @@ def up() -> None:
     # The code the machine runs travels through S3, like the weights, so a
     # replacement always starts from exactly what was last deployed.
     aws("s3", "cp", str(HERE.parent / "serve.py"), f"s3://{BUCKET}/{CODE_KEY}")
+    # serve.py imports mtfix.py (translation pre and post steps), kept beside it.
+    aws("s3", "cp", str(HERE.parent / "mtfix.py"), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/mtfix.py")
+    # sensitive.py decides the "check with a person" flag in /translate responses.
+    aws("s3", "cp", str(HERE.parent / "sensitive.py"), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/sensitive.py")
+    # romanized.py reads Amharic typed in Latin letters into Fidel; its English word list beside it.
+    for f in ("romanized.py", "romanized_en.txt"):
+        aws("s3", "cp", str(HERE.parent / f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/{f}")
     secret()
 
     alb_sg = sg(f"{NAME}-alb", "Hohe ASR load balancer")
@@ -238,10 +317,18 @@ def status() -> None:
 
 
 def restart() -> None:
-    """New code or new weights: replace the machine, which re-runs user_data."""
+    """New code or new weights: replace the machines, which re-runs user_data.
+
+    Launch before terminate: MinHealthyPercentage 100 with MaxHealthyPercentage
+    200 makes the group start the replacement first, wait until the balancer
+    calls it healthy, and only then retire the old one, so at least one machine
+    answers throughout. (It used to be 0, which stops the old one first and
+    takes ASR down for the boot, a few minutes.)
+    """
+    pref = {"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200, "InstanceWarmup": 300}
     aws("autoscaling", "start-instance-refresh", "--auto-scaling-group-name", NAME,
-        "--preferences", json.dumps({"MinHealthyPercentage": 0, "InstanceWarmup": 600}))
-    print("replacing the machine; watch with --status")
+        "--preferences", json.dumps(pref))
+    print("replacing machines, new one first; watch with --status")
 
 
 def down() -> None:

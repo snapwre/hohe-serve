@@ -12,6 +12,28 @@ POST /transcribe   multipart, field "audio", any format ffmpeg reads
 GET /health        open, because the load balancer asks it and cannot send a header
 ```
 
+## Translation
+
+The same machines also serve Hohe Translate (Amharic and English, both ways),
+when `TRANSLATE_DIR` points at a CTranslate2 model folder that holds
+`tokenizer.json`. Leave it unset and the service is ASR only.
+
+```
+POST /translate    JSON {"text": "ሰላም ነው። እንዴት ነህ?", "direction": "am->en"}
+  -> {"translation": "...", "direction": "am->en",
+      "sentences": [{"source": "...", "translation": "..."}],
+      "computeMs": 420, "model": "hohe-translate v0.1"}
+```
+
+`direction` is `am->en`, `en->am` or `auto` (reads the script). Long text is split
+into sentences, translated as one batch and joined again; the limit is
+`TRANSLATE_MAX_CHARS` (5000). The `x-asr-secret` header applies as for ASR.
+
+CPU is the default (int8). Moving to a GPU is configuration: `TRANSLATE_DEVICE=cuda`
+and `TRANSLATE_COMPUTE_TYPE=float16` with the float16 build from the release, or in
+`deploy/config.json` the keys `translate_device` and `translate_compute_type`
+(plus a GPU instance type). `TRANSLATE_THREADS` sets CPU threads per translation.
+
 ## Streaming, without pretending
 
 This is a CTC model. It reads a piece of audio in one pass instead of
@@ -56,6 +78,34 @@ and wrong on the internet.
 
 To serve your own fine-tune, mount it: `-v /path/to/model:/model`.
 
+## More than one at a time
+
+`CONCURRENCY` (default 2) is how many clips the machine transcribes at once.
+The cores are divided between the slots, so two slots get two threads each on a
+four core box, and `TORCH_THREADS` overrides that split if you want it
+elsewhere.
+
+It is worth understanding the trade before changing it. Throughput and
+concurrency both improve as slots go up, and the latency of any single clip
+gets worse, because that clip now has fewer cores to itself. Measured on a five
+second clip:
+
+| slots x threads | per clip | fleet throughput | concurrent clips |
+|---|---:|---:|---:|
+| 1 x 4 | 0.39 s | 12.8x realtime | 1 |
+| **2 x 2** | **0.68 s** | **14.8x realtime** | **2** |
+| 4 x 1 | 1.16 s | 17.3x realtime | 4 |
+
+Two is the default because a short clip still answers in well under a second
+and a second caller no longer waits for the first. Use four for bulk work where
+nothing is watching an individual response, and one if a single clip's latency
+is the only thing that matters.
+
+The model is not copied per slot. One instance in eval mode under `no_grad` has
+no state to mutate, so the slots share it and memory does not change with
+`CONCURRENCY`. `GET /health` reports `capacity`, `threads_per_slot` and whether
+every slot is busy.
+
 ## Which machine
 
 Measured, not guessed. The sweep is in
@@ -69,12 +119,45 @@ weights that were evaluated. Set `INT8=0` to turn it off.
 
 The service uses a GPU if it finds one and expects not to.
 
+## Romanized Amharic (romanized.py)
+
+Many people type Amharic in Latin letters ("endet neh", "sira tru new"). When
+`TRANSLIT_DIR` points at the hohe-romanized CTranslate2 folder (a ByT5-small
+fine-tune, roman to Fidel), `/translate` checks Latin-script input first:
+
+- `direction: "am->en"` (or an instruction such as "to english") on Latin text: always converted.
+- `direction: "auto"`: converted when `looks_romanized()` says the words are Amharic
+  (English word list ratio, romanized cue words such as neh, nw, betam, and Amharic word shapes).
+- `direction: "en->am"`: never converted.
+
+A converted request is translated am->en from the Fidel reading, and the
+response adds `"romanized_input": true`, `"fidel": "እንዴት ነህ"` and `"romanizedMs"`.
+English words inside the line stay in Latin. On its own:
+
+```
+POST /romanized-to-fidel   JSON {"text": "endet neh"}
+  -> {"fidel": "እንዴት ነህ", "looks_romanized": true, "computeMs": 60, "model": "hohe-romanized v0.1"}
+```
+
+`deploy/config.json` key `translit_prefix` names the model folder in the work bucket.
+`HOMOPHONE_FOLD=1` (off by default, not approved for production) folds homophone
+letters (ሐ/ኀ to ሀ, ሠ to ሰ, ዐ to አ, ፀ to ጸ) on the am->en source before translating.
+
+## Translation extras (mtfix.py)
+
+`mtfix.py` holds the steps around the model: it strips instruction phrases
+("to english", "translate:", "ወደ እንግሊዝኛ") and uses them as a direction hint,
+collapses looped output, and appends converted dates and clock times in
+parentheses (Ethiopian and Gregorian calendars, Amharic and Western clock).
+`python3 check_mtfix.py` runs its self-check. `--restart` is launch-before-
+terminate, so one machine stays healthy during a deploy.
+
 ## Deploying it
 
 ```
 deploy/launch.py --up        # create or update everything, print the address
 deploy/launch.py --status
-deploy/launch.py --restart   # after new code or new weights
+deploy/launch.py --restart   # after new code or new weights (--up first, it uploads serve.py and mtfix.py)
 deploy/launch.py --down
 ```
 
