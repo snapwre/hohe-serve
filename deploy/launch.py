@@ -170,7 +170,7 @@ def resolve_model() -> tuple[str, str, str]:
         )
         if r.returncode != 0:
             sys.exit(f"cannot read s3://{MODEL_BUCKET}/{key}\n{r.stderr.strip()}\n"
-                     f"set it with: python ../models-bucket/channel.py set {MODEL} {CHANNEL} <version>")
+                     f"set it with: python ../../ml/common/models-bucket/channel.py set {MODEL} {CHANNEL} <version>")
         version = r.stdout.strip()
         if not version:
             sys.exit(f"s3://{MODEL_BUCKET}/{key} is empty; nothing is on the {CHANNEL} channel")
