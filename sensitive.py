@@ -85,10 +85,23 @@ _EN = {c: _en_regex(w) for c, w in EN.items()}
 _AM = {c: _am_regex(c) for c in AM}
 ORDER = ("health", "legal", "money")
 
+# Fixed greetings contain a topic word without being about it: ጤና ይስጥልኝ is
+# "hello" and only literally "may health be given to me". They are removed
+# before the check. Only the whole greeting is removed, so "ጤና" elsewhere in the
+# text still counts.
+_LETTER = "ሀ-ፚ"  # Ethiopic letters only, not the punctuation (፣ ። are inside _ETH)
+_GREETING = re.compile(
+    "(?<![" + _LETTER + "])ጤና\\s*ይስጥል(?:ኝ|ን|ሽ|ህ|ዎት|ዎ|ችሁ)?(?![" + _LETTER + "])"
+)
+
+
+def _strip_greetings(text: str) -> str:
+    return _GREETING.sub(" ", text)
+
 
 def sensitive(*texts: str) -> str | None:
     """Topic of the first matching category in ORDER across all given texts, else None."""
-    joined = "\n".join(t for t in texts if t)
+    joined = _strip_greetings("\n".join(t for t in texts if t))
     if not joined.strip():
         return None
     for cat in ORDER:
