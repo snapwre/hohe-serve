@@ -49,9 +49,10 @@ from typing import AsyncIterator
 
 import numpy as np
 import torch
-from fastapi import Body, FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
+import langs
 import lexicon
 import mtfix
 import romanized
@@ -644,12 +645,16 @@ def align(audio: np.ndarray) -> list[dict]:
     return out
 
 
-async def transcribe_stream(audio: np.ndarray) -> AsyncIterator[bytes]:
+async def transcribe_stream(audio: np.ndarray, lang: str = langs.DEFAULT) -> AsyncIterator[bytes]:
     started = time.monotonic()
     seconds = len(audio) / SR
     said: list[str] = []
+    extra = langs.get(lang) if lang != langs.DEFAULT else None
     for a, b in cut_points(audio):
-        piece = await transcribe_piece(audio[a:b])
+        # Amharic goes the way it always has (batched on a GPU). Another
+        # language has its own model and decoder, one piece at a time.
+        piece = (await asyncio.to_thread(langs.run_piece, extra, audio[a:b]) if extra is not None
+                 else await transcribe_piece(audio[a:b]))
         if piece:
             said.append(piece)
         yield json.dumps({"partial": " ".join(said)}, ensure_ascii=False).encode() + b"\n"
@@ -689,10 +694,25 @@ def cap_seconds(header: str | None) -> float:
     return min(asked, MAX_SECONDS)
 
 
+def pick_language(header: str | None, field: str | None) -> str:
+    """`x-language` header or a `language` form field; empty means Amharic.
+    om, orm, oromo and "afaan oromoo" all mean Afaan Oromoo."""
+    try:
+        lang = langs.normalise(header or field)
+    except ValueError as exc:
+        raise HTTPException(422, f"unknown language {str(exc)!r}; use am (Amharic) or om (Afaan Oromoo)")
+    if lang != langs.DEFAULT and langs.get(lang) is None:
+        raise HTTPException(503, f"{lang} is not loaded on this machine")
+    return lang
+
+
 @app.post("/transcribe")
 async def transcribe(audio: UploadFile, x_asr_secret: str | None = Header(default=None),
-                     x_max_seconds: str | None = Header(default=None)):
+                     x_max_seconds: str | None = Header(default=None),
+                     x_language: str | None = Header(default=None),
+                     language: str | None = Form(default=None)):
     check(x_asr_secret)
+    lang = pick_language(x_language, language)
     raw = await audio.read()
     if len(raw) > MAX_BYTES:
         raise HTTPException(413, "too big")
@@ -707,7 +727,7 @@ async def transcribe(audio: UploadFile, x_asr_secret: str | None = Header(defaul
         # Held for the whole response, so a slot covers one clip from first
         # chunk to last rather than being handed over mid-stream.
         async with _slots:
-            async for line in transcribe_stream(samples):
+            async for line in transcribe_stream(samples, lang):
                 yield line
 
     return StreamingResponse(body(), media_type="application/x-ndjson")
@@ -779,7 +799,10 @@ async def health():
                            "model": TRANSLATE_MODEL_NAME,
                            "lexicon": len(lexicon._AM_EN) + len(lexicon._EN_AM)}
                           if _translator is not None else None),
-            "romanized": romanized.TRANSLIT_MODEL_NAME if romanized.ready() else None}
+            "romanized": romanized.TRANSLIT_MODEL_NAME if romanized.ready() else None,
+            # Speech languages this machine transcribes, beside Amharic (`model`).
+            "languages": {"amh": {"model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"), "decoder": "greedy"},
+                          **langs.loaded()}}
 
 
 @app.on_event("startup")
@@ -795,6 +818,9 @@ async def startup() -> None:
     if _translator is not None:
         n = await asyncio.to_thread(lexicon.load)
         log.info("lexicon: %d exact lookups from %s", n, lexicon.LEXICON_DIR or "(none)")
+    # Extra speech languages last, after everything Amharic needs is up, so a
+    # slow or failed load never delays or breaks Amharic.
+    await asyncio.to_thread(langs.load_all, _device, os.environ.get("INT8", "1") != "0")
     try:
         if await asyncio.to_thread(romanized.load):
             log.info("romanized converter ready (%s, %s)", romanized.TRANSLIT_DEVICE, romanized.TRANSLIT_COMPUTE_TYPE)

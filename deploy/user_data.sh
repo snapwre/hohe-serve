@@ -42,6 +42,43 @@ aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/sensitive.py" /opt/hohe/app/sensitive.py 
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized.py" /opt/hohe/app/romanized.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized_en.txt" /opt/hohe/app/romanized_en.txt || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/lexicon.py" /opt/hohe/app/lexicon.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/langs.py" /opt/hohe/app/langs.py || exit 1
+
+# Speech languages beside Amharic, optional and never fatal: a language that
+# cannot be fetched or built is left out and Amharic serves as before.
+# LANG_SPECS is "code=prefix|name;..." with prefixes in BUCKET (release folders
+# with decoder.json and lm/). The LM decoder needs pyctcdecode and kenlm; kenlm
+# has no wheel on PyPI, so the first machine builds one and leaves it in
+# s3://$BUCKET/hohe/wheels/ for every machine after it.
+LANG_SPECS="@@LANG_SPECS@@"
+LANG_MODELS=""
+if [ -n "$LANG_SPECS" ]; then
+  LM_OK=1
+  mkdir -p /opt/wheels
+  if aws s3 cp "s3://$BUCKET/hohe/wheels/" /opt/wheels/ --recursive --exclude "*" --include "kenlm-*.whl" --only-show-errors \
+     && ls /opt/wheels/kenlm-*.whl >/dev/null 2>&1; then
+    pip install -q /opt/wheels/kenlm-*.whl || LM_OK=0
+  else
+    dnf install -y -q gcc-c++ python3.11-devel zlib-devel bzip2-devel xz-devel boost-devel cmake || true
+    if pip wheel -q --no-deps -w /opt/wheels "kenlm==0.2.0" && pip install -q /opt/wheels/kenlm-*.whl; then
+      aws s3 cp /opt/wheels/ "s3://$BUCKET/hohe/wheels/" --recursive --exclude "*" --include "kenlm-*.whl" --only-show-errors || true
+    else
+      LM_OK=0
+    fi
+  fi
+  pip install -q "pyctcdecode==0.5.0" || LM_OK=0
+  IFS=';' read -ra SPECS <<< "$LANG_SPECS"
+  for spec in "${SPECS[@]}"; do
+    code="${spec%%=*}"; rest="${spec#*=}"; prefix="${rest%%|*}"; lname="${rest#*|}"
+    dir="/model-$code"
+    mkdir -p "$dir"
+    if aws s3 sync "s3://$BUCKET/$prefix" "$dir" --only-show-errors --exclude "*.md" --exclude "selection.json"; then
+      # Without the LM packages the folder still works, decoded greedily.
+      [ "$LM_OK" = 1 ] || rm -f "$dir/decoder.json"
+      LANG_MODELS="${LANG_MODELS:+$LANG_MODELS;}$code=$dir|$lname"
+    fi
+  done
+fi
 # Translation is optional: with no prefix the machine serves ASR only.
 TRANSLATE_PREFIX=@@TRANSLATE_PREFIX@@
 TRANSLATE_ENV=""
@@ -84,6 +121,7 @@ Environment=OMP_NUM_THREADS=@@THREADS@@
 Environment=MKL_NUM_THREADS=@@THREADS@@
 $TRANSLATE_ENV
 $TRANSLIT_ENV
+Environment="LANG_MODELS=$LANG_MODELS"
 ExecStart=/opt/hohe/bin/python /opt/hohe/app/serve.py
 Restart=always
 RestartSec=5

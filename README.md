@@ -12,6 +12,33 @@ POST /transcribe   multipart, field "audio", any format ffmpeg reads
 GET /health        open, because the load balancer asks it and cannot send a header
 ```
 
+## Other languages (langs.py)
+
+Amharic is the default and is served exactly as before. Afaan Oromoo (and any
+later language) is a second model on the same machine, chosen per request:
+
+```
+curl -H "x-language: om" -F audio=@clip.ogg http://localhost:8080/transcribe
+curl -F language=orm -F audio=@clip.ogg http://localhost:8080/transcribe
+```
+
+`om`, `orm`, `oromo` and `afaan oromoo` all work; empty means Amharic; an
+unknown language is 422, and a known one that this machine did not load is 503.
+`GET /health` lists what is loaded under `languages`.
+
+It is configuration, not code. `deploy/config.json` key `languages` is a list
+of `{"code", "prefix", "name"}`; each prefix is a release folder in the work
+bucket (the instance profile cannot read the release bucket, so copy it there
+first). The machine reads `decoder.json` in that folder: for Oromo that is
+pyctcdecode with the 5-gram in `lm/` and its unigram list (alpha 0.4, beta 0,
+beam 64), with punctuation and language tags folded into the blank, exactly as
+the scored runs did. Without decoder.json a language is decoded greedily. A
+language that fails to load is left out and Amharic carries on. kenlm has no
+wheel on PyPI, so the first machine builds one and leaves it in
+`s3://<bucket>/hohe/wheels/`.
+
+`/words` (timed captions) and `/translate` are Amharic only.
+
 ## Translation
 
 The same machines also serve Hohe Translate (Amharic and English, both ways),

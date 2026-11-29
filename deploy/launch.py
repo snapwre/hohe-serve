@@ -89,6 +89,11 @@ TRANSLATE_NAME = CFG.get("translate_name", "hohe-translate v0.1")
 #: Optional romanized-Amharic converter (CTranslate2 ByT5), a folder at this prefix in `bucket`.
 TRANSLIT_PREFIX = CFG.get("translit_prefix", "")
 TRANSLIT_NAME = CFG.get("translit_name", "hohe-romanized v0.1")
+#: Speech languages beside Amharic: a list of {"code", "prefix", "name"}, each a
+#: release folder (weights, decoder.json, lm/) at `prefix` in `bucket`. Pinned
+#: here like the Amharic prefix, so every machine in the group serves the same.
+LANG_SPECS = ";".join(f"{x['code']}={x['prefix']}|{x.get('name', x['code'])}"
+                      for x in CFG.get("languages", []))
 SECRET_PARAM = CFG.get("secret_param", "/hohe/asr-secret")
 NAME = CFG.get("name", "hohe-asr")
 PORT = int(CFG.get("port", 8080))
@@ -190,6 +195,8 @@ def user_data() -> str:
     # afterwards is which weights went out.
     print(f"model: {described}")
     print(f"       s3://{model_bucket}/{model_prefix}/")
+    for x in CFG.get("languages", []):
+        print(f"  + {x['code']}: s3://{BUCKET}/{x['prefix']}/ ({x.get('name', x['code'])})")
     t = (HERE / "user_data.sh").read_text()
     for k, v in {"@@BUCKET@@": BUCKET, "@@MODEL_BUCKET@@": model_bucket,
                  "@@MODEL_PREFIX@@": model_prefix, "@@CODE_KEY@@": CODE_KEY,
@@ -197,7 +204,8 @@ def user_data() -> str:
                  "@@TRANSLATE_PREFIX@@": TRANSLATE_PREFIX, "@@TRANSLATE_DEVICE@@": TRANSLATE_DEVICE,
                  "@@TRANSLATE_COMPUTE_TYPE@@": TRANSLATE_COMPUTE_TYPE,
                  "@@TRANSLATE_NAME@@": TRANSLATE_NAME,
-                 "@@TRANSLIT_PREFIX@@": TRANSLIT_PREFIX, "@@TRANSLIT_NAME@@": TRANSLIT_NAME}.items():
+                 "@@TRANSLIT_PREFIX@@": TRANSLIT_PREFIX, "@@TRANSLIT_NAME@@": TRANSLIT_NAME,
+                 "@@LANG_SPECS@@": LANG_SPECS}.items():
         t = t.replace(k, v)
     assert "@@" not in t, "unfilled placeholder in user_data.sh"
     return base64.b64encode(t.encode()).decode()
@@ -213,7 +221,8 @@ def up() -> None:
     aws("s3", "cp", str(HERE.parent / "sensitive.py"), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/sensitive.py")
     # romanized.py reads Amharic typed in Latin letters into Fidel; its English word list beside it.
     # lexicon.py: exact proverb and greeting lookups (data sits in the model folder).
-    for f in ("romanized.py", "romanized_en.txt", "lexicon.py"):
+    # langs.py: speech languages beside Amharic (config `languages`).
+    for f in ("romanized.py", "romanized_en.txt", "lexicon.py", "langs.py"):
         aws("s3", "cp", str(HERE.parent / f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/{f}")
     secret()
 
@@ -275,15 +284,16 @@ def up() -> None:
     if asg and asg["AutoScalingGroups"]:
         aws("autoscaling", "update-auto-scaling-group", "--auto-scaling-group-name", NAME,
             "--mixed-instances-policy", json.dumps(policy), "--min-size", "1",
-            "--max-size", str(MAX_MACHINES))
+            "--max-size", str(MAX_MACHINES), "--health-check-grace-period", "900")
     else:
         aws("autoscaling", "create-auto-scaling-group", "--auto-scaling-group-name", NAME,
             "--mixed-instances-policy", json.dumps(policy), "--min-size", "1",
             "--max-size", str(MAX_MACHINES),
             "--desired-capacity", "1", "--vpc-zone-identifier", ",".join(SUBNETS),
             "--target-group-arns", tg_arn, "--health-check-type", "ELB",
-            # Long enough for a boot that installs torch and copies the weights.
-            "--health-check-grace-period", "600",
+            # Long enough for a boot that installs torch, copies the weights of
+            # every language and, on the very first boot, builds the kenlm wheel.
+            "--health-check-grace-period", "900",
             "--tags", f"Key=Name,Value={NAME},PropagateAtLaunch=true")
     # Target tracking rather than step scaling: one rule, no alarms to keep in
     # sync, and AWS handles the cooldowns. Scaling in is slow on purpose, so a

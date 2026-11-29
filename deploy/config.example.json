@@ -22,5 +22,13 @@
   "secret_param": "/hohe/asr-secret",
   "name": "hohe-asr",
   "port": 8080,
-  "translit_prefix": "translit/v0.1/model/ct2-int8"
+  "translit_prefix": "translit/v0.1/model/ct2-int8",
+  "_comment_languages": "Speech languages beside Amharic. Each prefix is a release folder in `bucket` (weights, decoder.json, lm/); copy it there from the release bucket, because the instance profile reads the work bucket.",
+  "languages": [
+    {
+      "code": "orm",
+      "prefix": "asr/orm/hohe-asr-oromo/v0.3",
+      "name": "hohe-asr-oromo v0.3"
+    }
+  ]
 }
