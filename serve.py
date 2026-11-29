@@ -52,6 +52,7 @@ import torch
 from fastapi import Body, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
+import lexicon
 import mtfix
 import romanized
 import sensitive
@@ -340,9 +341,16 @@ async def translate(body: dict = Body(...), x_asr_secret: str | None = Header(de
         raise HTTPException(400, "no text")
     src_in = [romanized.fold_homophones(x) for x in flat] if (
         romanized.HOMOPHONE_FOLD and direction == "am->en") else flat
-    async with _translate_slot:
-        done = await asyncio.to_thread(run_translate, src_in, direction)
-    done = [mtfix.collapse_repeats(t) for t in done]
+    # Whole sentences that are a known proverb or greeting skip the model.
+    hits = [lexicon.lookup(x, direction) for x in flat]
+    todo = [i for i, h in enumerate(hits) if h is None]
+    model_out: list[str] = []
+    if todo:
+        async with _translate_slot:
+            model_out = await asyncio.to_thread(run_translate, [src_in[i] for i in todo], direction)
+    done = [h[0] if h else "" for h in hits]
+    for i, t in zip(todo, model_out):
+        done[i] = mtfix.collapse_repeats(t)
     notes: list[str] = []
     for i, (src_s, t) in enumerate(zip(flat, done)):
         done[i], added = mtfix.annotate(src_s, t, direction)
@@ -350,7 +358,8 @@ async def translate(body: dict = Body(...), x_asr_secret: str | None = Header(de
     it = iter(done)
     lines = [" ".join(next(it) for _ in p) for p in paras]
     return {"translation": "\n".join(lines).strip(), "direction": direction,
-            "sentences": [{"source": s, "translation": t} for s, t in zip(flat, done)],
+            "sentences": [{"source": s, "translation": t, **({"lookup": h[1]} if h else {})}
+                          for s, t, h in zip(flat, done, hits)],
             "computeMs": int((time.monotonic() - started) * 1000), "model": TRANSLATE_MODEL_NAME,
             "stripped": text != original.strip() and not roman_in, "converted": notes,
             "sensitive": sensitive.sensitive(text, *lines),
@@ -767,7 +776,9 @@ async def health():
             "batch_max": BATCH_MAX,
             "model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"),
             "translate": ({"device": TRANSLATE_DEVICE, "compute_type": TRANSLATE_COMPUTE_TYPE,
-                           "model": TRANSLATE_MODEL_NAME} if _translator is not None else None),
+                           "model": TRANSLATE_MODEL_NAME,
+                           "lexicon": len(lexicon._AM_EN) + len(lexicon._EN_AM)}
+                          if _translator is not None else None),
             "romanized": romanized.TRANSLIT_MODEL_NAME if romanized.ready() else None}
 
 
@@ -781,6 +792,9 @@ async def startup() -> None:
                  BATCH_MAX, BATCH_WAIT_MS)
     await asyncio.to_thread(load)
     await asyncio.to_thread(load_translator)
+    if _translator is not None:
+        n = await asyncio.to_thread(lexicon.load)
+        log.info("lexicon: %d exact lookups from %s", n, lexicon.LEXICON_DIR or "(none)")
     try:
         if await asyncio.to_thread(romanized.load):
             log.info("romanized converter ready (%s, %s)", romanized.TRANSLIT_DEVICE, romanized.TRANSLIT_COMPUTE_TYPE)

@@ -95,7 +95,9 @@ PORT = int(CFG.get("port", 8080))
 #: Ordered by preference. Several families and sizes so the spot pool is deep
 #: enough that we are rarely without capacity; capacity-optimized picks whichever
 #: is least likely to be interrupted right now.
-TYPES = ["c7i.xlarge", "c6i.xlarge", "c7a.xlarge", "m7i.xlarge", "c6a.xlarge"]
+#: 16 GB, not 8: ASR plus translation plus the romanized converter sit near
+#: 6.7 GB at rest, and the 8 GB c7i was OOM-killed twice on 28 Nov 2026.
+TYPES = ["m7i.xlarge", "m6i.xlarge", "m7a.xlarge", "m6a.xlarge", "r7i.xlarge"]
 #: One machine is the resting state and what the bot needs. The ceiling exists
 #: for the public demo: a link that does well puts a crowd behind a service that
 #: takes one clip at a time, and the failure is not abuse, it is being slow in
@@ -210,7 +212,8 @@ def up() -> None:
     # sensitive.py decides the "check with a person" flag in /translate responses.
     aws("s3", "cp", str(HERE.parent / "sensitive.py"), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/sensitive.py")
     # romanized.py reads Amharic typed in Latin letters into Fidel; its English word list beside it.
-    for f in ("romanized.py", "romanized_en.txt"):
+    # lexicon.py: exact proverb and greeting lookups (data sits in the model folder).
+    for f in ("romanized.py", "romanized_en.txt", "lexicon.py"):
         aws("s3", "cp", str(HERE.parent / f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/{f}")
     secret()
 

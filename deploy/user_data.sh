@@ -41,6 +41,7 @@ aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/mtfix.py" /opt/hohe/app/mtfix.py || exit 
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/sensitive.py" /opt/hohe/app/sensitive.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized.py" /opt/hohe/app/romanized.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized_en.txt" /opt/hohe/app/romanized_en.txt || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/lexicon.py" /opt/hohe/app/lexicon.py || exit 1
 # Translation is optional: with no prefix the machine serves ASR only.
 TRANSLATE_PREFIX=@@TRANSLATE_PREFIX@@
 TRANSLATE_ENV=""

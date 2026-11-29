@@ -322,8 +322,8 @@ def _fmt(total: int) -> str:
     return f"{h % 12 or 12}:{mi:02d} {'AM' if h < 12 else 'PM'}"
 
 
-def eth_times_to_west(text: str) -> list[str]:
-    out = []
+def _eth_times(text: str):
+    """(Ethiopian hour, minutes, [Western clock strings]) for each believable time."""
     for m in _AM_TIME.finditer(text):
         g = m.groupdict()
         e = int(g["ha"] or g["hb"] or g["hc"])
@@ -350,7 +350,12 @@ def eth_times_to_west(text: str) -> list[str]:
                 continue
             base = ((e + 6) % 12) * 60
             starts = [base, base + 720]
-        res = [_fmt(s + mins + delta) for s in starts]
+        yield e, mins + delta, [_fmt(s + mins + delta) for s in starts]
+
+
+def eth_times_to_west(text: str) -> list[str]:
+    out = []
+    for _e, _m, res in _eth_times(text):
         s = " or ".join(res)
         if s not in out:
             out.append(s)
@@ -406,13 +411,47 @@ def west_times_to_eth(text: str) -> list[str]:
 _END = re.compile(r"([.።!?፧\"'»”)\s]*)$")
 
 
+ETH_LATIN = ["Meskerem", "Tikimt", "Hidar", "Tahsas", "Tir", "Yekatit", "Megabit", "Miyazya",
+             "Ginbot", "Sene", "Hamle", "Nehase", "Pagume"]
+_ETH_LATIN_RX = (r"meskerem|meskarem|tikimt|tikemt|tekemt|hidar|hedar|tahsas|tahisas|tir|ter|"
+                 r"yekatit|megabit|miyazya|miyazia|ginbot|genbot|sene|hamle|nehase|nehasse|pagumen|pagume")
+_ANY_MONTH = f"{_EN_RX}|{_ETH_LATIN_RX}"
+
+
+def fix_literal(source: str, translation: str) -> str:
+    """Amharic to English: the model copies an Ethiopian date or hour as if it
+    were Western ("መስከረም 17 2019" -> "September 17, 2019", "ማታ 2 ሰዓት" ->
+    "2 p.m"). Where that literal copy is found, put the converted value in its
+    place, so the sentence does not say two different things."""
+    for m in _ETH_DATE.finditer(source):
+        d, y = _num(m["d1"] or m["d2"]), _num(m["y"])
+        mo = _ETH_SPELL[m["m1"] or m["m2"]]
+        if not d or not y or not (1900 <= y <= (2030 if m["mark"] else 2025)) or not eth_valid(y, mo, d):
+            continue
+        g = eth_to_greg(y, mo, d)
+        greg = f"{EN_MONTHS[g.month - 1]} {g.day}, {g.year}"
+        lit = re.compile(rf"\b(?:(?:{_ANY_MONTH})\.?\s+{d}(?:st|nd|rd|th)?|{d}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{_ANY_MONTH})\.?)"
+                         rf"\s*,?\s*{y}(?:\s*(?:E\.?C\.?|A\.?D\.?))?(?!\d)", re.I)
+        translation = lit.sub(f"{greg} ({ETH_LATIN[mo - 1]} {d}, {y} E.C.)", translation, count=1)
+    for e, mins, res in _eth_times(source):
+        if len(res) != 1:
+            continue
+        mm = rf"(?::{mins:02d})" + ("" if mins else "?")
+        lit = re.compile(rf"(?<![\d:]){e}{mm}\s*(?:a\.?\s?m\b(?:\.(?=\s*\w))?|p\.?\s?m\b(?:\.(?=\s*\w))?|o'?\s?clock\b)", re.I)
+        translation = lit.sub(res[0], translation, count=1)
+    return translation
+
+
 def annotate(source: str, translation: str, direction: str) -> tuple[str, list[str]]:
     """Append converted dates and clock times, in parentheses, to one sentence."""
     if not translation.strip():
         return translation, []
+    if direction == "am->en":
+        translation = fix_literal(source, translation)
     extra = (eth_dates_to_greg(source) + eth_times_to_west(source)) if direction == "am->en" \
         else (greg_dates_to_eth(source) + west_times_to_eth(source))
-    extra = [e for e in extra if e.lower() not in translation.lower()]
+    low = translation.lower()
+    extra = [e for e in extra if e.lower() not in low and e.lower().replace(":00", "") not in low]
     if not extra:
         return translation, []
     m = _END.search(translation)

@@ -32,7 +32,7 @@ eq("round trip 2027-09-12", f.greg_to_eth(date(2027, 9, 12)), (2020, 1, 1))
 eq("en date -> eth", f.annotate("The meeting is on September 11, 2026.", "ስብሰባው ነው።", "en->am")[0],
    "ስብሰባው ነው (መስከረም 1 ቀን 2019 ዓ.ም.)።")
 eq("am date -> en", f.annotate("መስከረም 1 2019", "Meskerem 1 2019", "am->en")[0],
-   "Meskerem 1 2019 (September 11, 2026)")
+   "September 11, 2026 (Meskerem 1, 2019 E.C.)")
 eq("am date with ቀን and ዓ.ም.", f.eth_dates_to_greg("በጥቅምት 15 ቀን 2018 ዓ.ም. ተወለደ"), ["October 25, 2025"])
 eq("bad pagume ignored", f.eth_dates_to_greg("ጳጉሜ 6 2018"), [])
 eq("ጥር inside a word ignored", f.eth_dates_to_greg("ጥርጣሬ 12 2018"), [])
