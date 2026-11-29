@@ -60,7 +60,10 @@ if [ -n "$LANG_SPECS" ]; then
     pip install -q /opt/wheels/kenlm-*.whl || LM_OK=0
   else
     dnf install -y -q gcc-c++ python3.11-devel zlib-devel bzip2-devel xz-devel boost-devel cmake || true
-    if pip wheel -q --no-deps -w /opt/wheels "kenlm==0.2.0" && pip install -q /opt/wheels/kenlm-*.whl; then
+    # pip builds kenlm with a fresh CMake 4, which refuses kenlm's old
+    # cmake_minimum_required unless told the minimum policy to assume.
+    if CMAKE_POLICY_VERSION_MINIMUM=3.5 pip wheel -q --no-deps -w /opt/wheels "kenlm==0.2.0" \
+       && pip install -q /opt/wheels/kenlm-*.whl; then
       aws s3 cp /opt/wheels/ "s3://$BUCKET/hohe/wheels/" --recursive --exclude "*" --include "kenlm-*.whl" --only-show-errors || true
     else
       LM_OK=0
