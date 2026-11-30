@@ -78,6 +78,7 @@ if [ -n "$LANG_SPECS" ]; then
     if aws s3 sync "s3://$BUCKET/$prefix" "$dir" --only-show-errors --exclude "*.md" --exclude "selection.json"; then
       # Without the LM packages the folder still works, decoded greedily.
       [ "$LM_OK" = 1 ] || rm -f "$dir/decoder.json"
+      aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/decoders/$code.json" "$dir/decoder.override.json" --only-show-errors || true
       LANG_MODELS="${LANG_MODELS:+$LANG_MODELS;}$code=$dir|$lname"
     fi
   done

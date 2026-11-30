@@ -1,0 +1,6 @@
+{
+ "chunk_seconds": 20,
+ "chunk_slack": 2.5,
+ "cut_smoothing": "valid",
+ "measured": "ml/tasks/asr/experiments/2026-11-30-orm-long-decode/RESULTS.md (hohe-ml): WAXAL subset LM WER 24.55 -> 21.18, long 20-60 s slice 27.71 -> 25.15, read test 39.36 -> 37.64; alpha/beta kept (dev retune gained 0.2, noise)"
+}

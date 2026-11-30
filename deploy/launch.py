@@ -224,6 +224,9 @@ def up() -> None:
     # langs.py: speech languages beside Amharic (config `languages`).
     for f in ("romanized.py", "romanized_en.txt", "lexicon.py", "langs.py"):
         aws("s3", "cp", str(HERE.parent / f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/{f}")
+    # decoders/<code>.json: serving overrides for a language's decoder.json (see langs.py).
+    for f in sorted((HERE.parent / "decoders").glob("*.json")):
+        aws("s3", "cp", str(f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/decoders/{f.name}")
     secret()
 
     alb_sg = sg(f"{NAME}-alb", "Hohe ASR load balancer")

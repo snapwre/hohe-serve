@@ -437,29 +437,43 @@ def upsample(raw: bytes, rate: int) -> bytes:
     return p.stdout
 
 
-def cut_points(audio: np.ndarray) -> list[tuple[int, int]]:
+def cut_points(audio: np.ndarray, chunk: float | None = None, slack_s: float | None = None,
+               valid: bool = False) -> list[tuple[int, int]]:
     """Pieces of about CHUNK_SECONDS, each ending at a quiet instant.
 
     Loud, processed audio has no true silence, so this does not look for a
     threshold. It takes the quietest window near where the cut wants to be,
     which is the same idea the TikTok segmenter arrived at after a threshold
     found no pauses at all in loudness-processed video.
+
+    Amharic calls this with the defaults, exactly as before. Another language
+    may set its own chunk, slack and `valid` in its decoder.json (langs.py).
+    valid=True smooths with mode="valid": mode="same" pads the search window
+    with zeros, so its first and last 25 ms always look quieter than they are
+    and the cut drifts to ideal - slack or ideal + slack unless a real pause is
+    clearly quieter (ml/tasks/asr/experiments/2026-11-30-orm-long-decode).
     """
+    chunk = CHUNK_SECONDS if chunk is None else chunk
+    slack_s = CHUNK_SLACK if slack_s is None else slack_s
     n = len(audio)
-    step, slack = int(CHUNK_SECONDS * SR), int(CHUNK_SLACK * SR)
-    if n <= (CHUNK_SECONDS + CHUNK_SLACK) * SR:
+    step, slack = int(chunk * SR), int(slack_s * SR)
+    if n <= (chunk + slack_s) * SR:
         return [(0, n)]
     win = int(0.05 * SR)
     energy = np.abs(audio)
     pieces, start = [], 0
-    while n - start > (CHUNK_SECONDS + CHUNK_SLACK) * SR:
+    while n - start > (chunk + slack_s) * SR:
         ideal = start + step
         lo, hi = max(start + win, ideal - slack), min(n - win, ideal + slack)
         window = energy[lo:hi]
         # Mean over a short window rather than a single sample: one quiet
         # sample happens inside every vowel.
-        smooth = np.convolve(window, np.ones(win) / win, mode="same") if len(window) > win else window
-        cut = lo + int(np.argmin(smooth)) if len(smooth) else ideal
+        if valid and len(window) > win:
+            smooth = np.convolve(window, np.ones(win) / win, mode="valid")
+            cut = lo + win // 2 + int(np.argmin(smooth))
+        else:
+            smooth = np.convolve(window, np.ones(win) / win, mode="same") if len(window) > win else window
+            cut = lo + int(np.argmin(smooth)) if len(smooth) else ideal
         pieces.append((start, cut))
         start = cut
     pieces.append((start, n))
@@ -650,7 +664,9 @@ async def transcribe_stream(audio: np.ndarray, lang: str = langs.DEFAULT) -> Asy
     seconds = len(audio) / SR
     said: list[str] = []
     extra = langs.get(lang) if lang != langs.DEFAULT else None
-    for a, b in cut_points(audio):
+    cuts = (cut_points(audio, extra.chunk_seconds, extra.chunk_slack, extra.cut_valid) if extra is not None
+            else cut_points(audio))
+    for a, b in cuts:
         # Amharic goes the way it always has (batched on a GPU). Another
         # language has its own model and decoder, one piece at a time.
         piece = (await asyncio.to_thread(langs.run_piece, extra, audio[a:b]) if extra is not None

@@ -81,9 +81,14 @@ class LangModel:
     fold_cols: list[int] | None = None
     tag: str = ""
     device: str = "cpu"
+    #: How serve.cut_points cuts this language's audio; None means the Amharic default.
+    chunk_seconds: float | None = None
+    chunk_slack: float | None = None
+    cut_valid: bool = False
 
     def info(self) -> dict:
-        return {"model": self.name, "decoder": "lm" if self.decoder is not None else "greedy"}
+        return {"model": self.name, "decoder": "lm" if self.decoder is not None else "greedy",
+                "chunk_seconds": self.chunk_seconds}
 
 
 _MODELS: dict[str, LangModel] = {}
@@ -155,8 +160,18 @@ def _load_one(code: str, folder: str, name: str, device: str, int8: bool) -> Lan
         m = torch.ao.quantization.quantize_dynamic(m, {torch.nn.Linear}, dtype=torch.qint8, inplace=True)
     lm = LangModel(code=code, name=name, model=m, proc=proc, tag=f"[{code.upper()}]", device=device)
     dec_path = os.path.join(folder, "decoder.json")
-    if os.path.exists(dec_path):
-        cfg = json.load(open(dec_path))
+    cfg = json.load(open(dec_path)) if os.path.exists(dec_path) else {}
+    # decoder.override.json is ours (hohe-serve decoders/<code>.json, copied in by
+    # user_data): serving settings measured after the release, kept out of the
+    # release folder so the published files stay as published.
+    over = os.path.join(folder, "decoder.override.json")
+    if os.path.exists(over):
+        cfg = {**cfg, **json.load(open(over))}
+    if cfg.get("chunk_seconds") is not None:
+        lm.chunk_seconds = float(cfg["chunk_seconds"])
+        lm.chunk_slack = float(cfg.get("chunk_slack", 2.5))
+        lm.cut_valid = cfg.get("cut_smoothing") == "valid"
+    if cfg.get("decoder"):
         if cfg.get("decoder") != "pyctcdecode":
             raise RuntimeError(f"{dec_path}: unknown decoder {cfg.get('decoder')!r}")
         from pyctcdecode import build_ctcdecoder
@@ -169,8 +184,8 @@ def _load_one(code: str, folder: str, name: str, device: str, int8: bool) -> Lan
                                       alpha=float(cfg.get("alpha", 0.5)), beta=float(cfg.get("beta", 1.0)))
         lm.beam = int(cfg.get("beam_width", 64))
         lm.blank, lm.fold_cols = blank, _fold_cols(labels, blank)
-    log.info("%s ready (%s, %s) in %.1fs", code, name, "lm" if lm.decoder is not None else "greedy",
-             time.time() - t)
+    log.info("%s ready (%s, %s, chunks %s s) in %.1fs", code, name, "lm" if lm.decoder is not None else "greedy",
+             lm.chunk_seconds or "default", time.time() - t)
     return lm
 
 
