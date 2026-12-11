@@ -5,6 +5,9 @@
     ./launch.py --status
     ./launch.py --restart       # replace the machine (after new code or weights)
     ./launch.py --down          # remove it all
+    ./launch.py --gpu-up        # the GPU machine (group hohe-asr-gpu), listener GPU_PORT
+    ./launch.py --gpu-status
+    ./launch.py --gpu-restart
 
 The shape, and why:
 
@@ -102,7 +105,13 @@ PORT = int(CFG.get("port", 8080))
 #: is least likely to be interrupted right now.
 #: 16 GB, not 8: ASR plus translation plus the romanized converter sit near
 #: 6.7 GB at rest, and the 8 GB c7i was OOM-killed twice on 28 Nov 2026.
-TYPES = ["m7i.xlarge", "m6i.xlarge", "m7a.xlarge", "m6a.xlarge", "r7i.xlarge"]
+#:
+#: In priority order (capacity-optimized-prioritized), measured 11 Dec 2026 in
+#: BENCH.md: AMD Zen 4/5 parts have four real cores at xlarge where the m6a and
+#: Intel parts have two cores with SMT, and the m8a did a 178 s clip in 11.5 s
+#: against 57 s on the m6a, for about the same spot price. The older types stay
+#: at the end only so the group is never without capacity.
+TYPES = ["m8a.xlarge", "m7a.xlarge", "m6a.xlarge", "m7i.xlarge", "m6i.xlarge"]
 #: One machine is the resting state and what the bot needs. The ceiling exists
 #: for the public demo: a link that does well puts a crowd behind a service that
 #: takes one clip at a time, and the failure is not abuse, it is being slow in
@@ -114,6 +123,25 @@ MAX_MACHINES = 5
 #: than after they have given up.
 TARGET_CPU = 55.0
 THREADS = 4  # measured: eight is no faster and slower on short clips, see BENCH.md
+
+#: The GPU machine, approved 11 Dec 2026: one spot T4 as the primary for Amharic
+#: transcription, with the CPU group above as the always-on backup. Its own
+#: group (min 1, max 1), launch template and target group, reached through a
+#: second listener on the same internal load balancer, so the CPU address the
+#: bot and the subtitle tool use does not change. The API tries this first and
+#: retries once on the CPU group (apps/api/src/upstream/hohe-serve.ts).
+#:
+#: Spot only. g4dn.xlarge first; g5.xlarge and g6.xlarge are there for when the
+#: T4 pool is empty (it was, in every zone, on the day this was written), at
+#: roughly 1.5x to 2x the price. On-demand is NOT automatic: while no GPU spot is
+#: to be had the CPU group serves everything, and switching to on-demand
+#: (about $480 a month for g4dn) is a decision, set "gpu_on_demand": true.
+GPU = CFG.get("gpu", {})
+GPU_NAME = f"{NAME}-gpu"
+GPU_PORT = int(GPU.get("port", 8081))
+GPU_TYPES = GPU.get("types", ["g4dn.xlarge", "g5.xlarge", "g6.xlarge"])
+GPU_BATCH_MAX = int(GPU.get("batch_max", 8))
+GPU_ON_DEMAND = bool(GPU.get("on_demand", False))
 
 
 def aws(*a: str, check: bool = True) -> str:
@@ -211,6 +239,94 @@ def user_data() -> str:
     return base64.b64encode(t.encode()).decode()
 
 
+def dlami() -> str:
+    """The newest AWS Deep Learning AMI with PyTorch on Amazon Linux 2023."""
+    got = j("ec2", "describe-images", "--owners", "amazon", "--filters",
+            "Name=name,Values=Deep Learning OSS Nvidia Driver AMI GPU PyTorch*Amazon Linux 2023*",
+            "Name=state,Values=available")
+    imgs = sorted(got["Images"], key=lambda i: i["CreationDate"])
+    if not imgs:
+        sys.exit("no Deep Learning AMI found")
+    print(f"gpu ami: {imgs[-1]['Name']}")
+    return imgs[-1]["ImageId"]
+
+
+def gpu_user_data() -> str:
+    model_bucket, model_prefix, described = resolve_model()
+    print(f"model: {described}")
+    t = (HERE / "user_data_gpu.sh").read_text()
+    for k, v in {"@@BUCKET@@": BUCKET, "@@MODEL_BUCKET@@": model_bucket, "@@MODEL_PREFIX@@": model_prefix,
+                 "@@CODE_KEY@@": CODE_KEY, "@@SECRET_PARAM@@": SECRET_PARAM,
+                 "@@BATCH_MAX@@": str(GPU_BATCH_MAX)}.items():
+        t = t.replace(k, v)
+    assert "@@" not in t, "unfilled placeholder in user_data_gpu.sh"
+    return base64.b64encode(t.encode()).decode()
+
+
+def gpu_up() -> None:
+    """Run --up first: this reuses its code upload, security groups and balancer."""
+    alb_sg = sg(f"{NAME}-alb", "Hohe ASR load balancer")
+    inst_sg = sg(f"{NAME}-inst", "Hohe ASR machines")
+    aws("ec2", "authorize-security-group-ingress", "--group-id", alb_sg, "--protocol", "tcp",
+        "--port", str(GPU_PORT), "--source-group", CLIENT_SG, check=False)
+
+    data = {"ImageId": dlami(), "IamInstanceProfile": {"Name": PROFILE_NAME},
+            "SecurityGroupIds": [inst_sg], "UserData": gpu_user_data(),
+            # The AMI's root volume is large already; the weights are 2.4 GB.
+            "BlockDeviceMappings": [{"DeviceName": "/dev/xvda",
+                                     "Ebs": {"VolumeSize": 120, "VolumeType": "gp3", "DeleteOnTermination": True}}],
+            "TagSpecifications": [{"ResourceType": "instance", "Tags": [
+                {"Key": "Name", "Value": GPU_NAME}, {"Key": "Protected", "Value": "true"}]}],
+            "MetadataOptions": {"HttpTokens": "required"}}
+    lt = j("ec2", "describe-launch-templates", "--filters", f"Name=launch-template-name,Values={GPU_NAME}", check=False)
+    if lt and lt["LaunchTemplates"]:
+        aws("ec2", "create-launch-template-version", "--launch-template-name", GPU_NAME,
+            "--source-version", "$Latest", "--launch-template-data", json.dumps(data))
+    else:
+        aws("ec2", "create-launch-template", "--launch-template-name", GPU_NAME,
+            "--launch-template-data", json.dumps(data))
+
+    tg = j("elbv2", "describe-target-groups", "--names", GPU_NAME, check=False)
+    if tg and tg["TargetGroups"]:
+        tg_arn = tg["TargetGroups"][0]["TargetGroupArn"]
+    else:
+        tg_arn = j("elbv2", "create-target-group", "--name", GPU_NAME, "--protocol", "HTTP", "--port", str(PORT),
+                   "--vpc-id", VPC, "--target-type", "instance", "--health-check-path", "/health",
+                   # Quick to notice a dead machine: the API only falls back
+                   # once the balancer says there is nobody to send to.
+                   "--health-check-interval-seconds", "10", "--healthy-threshold-count", "2",
+                   "--unhealthy-threshold-count", "2",
+                   )["TargetGroups"][0]["TargetGroupArn"]
+        # A spot machine leaving should not hold requests for the default 300 s.
+        aws("elbv2", "modify-target-group-attributes", "--target-group-arn", tg_arn,
+            "--attributes", "Key=deregistration_delay.timeout_seconds,Value=30")
+
+    lb = j("elbv2", "describe-load-balancers", "--names", NAME)["LoadBalancers"][0]
+    listeners = j("elbv2", "describe-listeners", "--load-balancer-arn", lb["LoadBalancerArn"])["Listeners"]
+    if not any(x["Port"] == GPU_PORT for x in listeners):
+        aws("elbv2", "create-listener", "--load-balancer-arn", lb["LoadBalancerArn"], "--protocol", "HTTP",
+            "--port", str(GPU_PORT), "--default-actions", f"Type=forward,TargetGroupArn={tg_arn}")
+
+    od = 100 if GPU_ON_DEMAND else 0
+    policy = {"LaunchTemplate": {
+        "LaunchTemplateSpecification": {"LaunchTemplateName": GPU_NAME, "Version": "$Latest"},
+        "Overrides": [{"InstanceType": t} for t in GPU_TYPES]},
+        "InstancesDistribution": {"OnDemandBaseCapacity": 0, "OnDemandPercentageAboveBaseCapacity": od,
+                                  "OnDemandAllocationStrategy": "prioritized",
+                                  "SpotAllocationStrategy": "capacity-optimized-prioritized"}}
+    asg = j("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", GPU_NAME, check=False)
+    common = ["--mixed-instances-policy", json.dumps(policy), "--min-size", "1", "--max-size", "1",
+              "--desired-capacity", "1", "--capacity-rebalance", "--health-check-grace-period", "900"]
+    if asg and asg["AutoScalingGroups"]:
+        aws("autoscaling", "update-auto-scaling-group", "--auto-scaling-group-name", GPU_NAME, *common)
+    else:
+        aws("autoscaling", "create-auto-scaling-group", "--auto-scaling-group-name", GPU_NAME, *common,
+            "--vpc-zone-identifier", ",".join(SUBNETS), "--target-group-arns", tg_arn,
+            "--health-check-type", "ELB", "--tags", f"Key=Name,Value={GPU_NAME},PropagateAtLaunch=true")
+    print(f"\nHOHE_SERVE_GPU_URL=http://{lb['DNSName']}:{GPU_PORT}")
+    print(f"types {', '.join(GPU_TYPES)}; {'on-demand' if GPU_ON_DEMAND else 'spot only'}; min 1 max 1")
+
+
 def up() -> None:
     # The code the machine runs travels through S3, like the weights, so a
     # replacement always starts from exactly what was last deployed.
@@ -282,8 +398,10 @@ def up() -> None:
         "Overrides": [{"InstanceType": t} for t in TYPES]},
         # Entirely spot. capacity-optimized picks the deepest pool, which is the
         # single biggest lever on how often we are interrupted.
+        # Prioritized: TYPES is in measured order of speed, and AWS still
+        # skips a type whose pool is short, so the order costs no capacity.
         "InstancesDistribution": {"OnDemandBaseCapacity": 0, "OnDemandPercentageAboveBaseCapacity": 0,
-                                  "SpotAllocationStrategy": "capacity-optimized"}}
+                                  "SpotAllocationStrategy": "capacity-optimized-prioritized"}}
     if asg and asg["AutoScalingGroups"]:
         aws("autoscaling", "update-auto-scaling-group", "--auto-scaling-group-name", NAME,
             "--mixed-instances-policy", json.dumps(policy), "--min-size", "1",
@@ -314,8 +432,8 @@ def up() -> None:
     print(f"ASR_SECRET: read it from SSM at {SECRET_PARAM}")
 
 
-def status() -> None:
-    asg = j("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", NAME, check=False)
+def status(name: str = NAME) -> None:
+    asg = j("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", name, check=False)
     if not asg or not asg["AutoScalingGroups"]:
         return print("not deployed")
     g = asg["AutoScalingGroups"][0]
@@ -324,7 +442,7 @@ def status() -> None:
     lb = j("elbv2", "describe-load-balancers", "--names", NAME, check=False)
     if lb and lb["LoadBalancers"]:
         print(f"  address http://{lb['LoadBalancers'][0]['DNSName']}:{PORT}")
-    tg = j("elbv2", "describe-target-groups", "--names", NAME, check=False)
+    tg = j("elbv2", "describe-target-groups", "--names", name, check=False)
     if tg and tg["TargetGroups"]:
         h = j("elbv2", "describe-target-health", "--target-group-arn", tg["TargetGroups"][0]["TargetGroupArn"])
         for t in h["TargetHealthDescriptions"]:
@@ -332,7 +450,7 @@ def status() -> None:
                   f"{t['TargetHealth'].get('Description', '')}")
 
 
-def restart() -> None:
+def restart(name: str = NAME) -> None:
     """New code or new weights: replace the machines, which re-runs user_data.
 
     Launch before terminate: MinHealthyPercentage 100 with MaxHealthyPercentage
@@ -342,7 +460,7 @@ def restart() -> None:
     takes ASR down for the boot, a few minutes.)
     """
     pref = {"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200, "InstanceWarmup": 300}
-    aws("autoscaling", "start-instance-refresh", "--auto-scaling-group-name", NAME,
+    aws("autoscaling", "start-instance-refresh", "--auto-scaling-group-name", name,
         "--preferences", json.dumps(pref))
     print("replacing machines, new one first; watch with --status")
 
@@ -362,10 +480,16 @@ def down() -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    for flag in ("up", "status", "restart", "down"):
+    for flag in ("up", "status", "restart", "down", "gpu-up", "gpu-status", "gpu-restart"):
         ap.add_argument(f"--{flag}", action="store_true")
     a = ap.parse_args()
-    if a.up:
+    if a.gpu_up:
+        gpu_up()
+    elif a.gpu_status:
+        status(GPU_NAME)
+    elif a.gpu_restart:
+        restart(GPU_NAME)
+    elif a.up:
         up()
     elif a.restart:
         restart()

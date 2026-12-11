@@ -107,31 +107,25 @@ To serve your own fine-tune, mount it: `-v /path/to/model:/model`.
 
 ## More than one at a time
 
-`CONCURRENCY` (default 2) is how many clips the machine transcribes at once.
-The cores are divided between the slots, so two slots get two threads each on a
-four core box, and `TORCH_THREADS` overrides that split if you want it
-elsewhere.
+Since 11 Dec 2026 the unit of work on CPU is a piece (one ~10 s cut), not a
+clip. `PIECE_WORKERS` workers (default: cores / `TORCH_THREADS`, with
+`TORCH_THREADS` 2) run pieces from every clip in flight, and one clip keeps up
+to `PIECE_WINDOW` (default: all workers) of its pieces going at once. So a lone
+three minute clip uses every core instead of half of them, and under load the
+pool serves the clip with the fewest pieces left first: a short clip arriving
+behind a long one waits for one running piece, not the whole recording.
 
-It is worth understanding the trade before changing it. Throughput and
-concurrency both improve as slots go up, and the latency of any single clip
-gets worse, because that clip now has fewer cores to itself. Measured on a five
-second clip:
+`CONCURRENCY` (default 8 on CPU) is now only admission: how many clips may be
+decoded and waiting at once, which bounds memory. On a GPU the batcher
+(`BATCH_MAX`, default 8) runs pieces of all clips together in one pass.
 
-| slots x threads | per clip | fleet throughput | concurrent clips |
-|---|---:|---:|---:|
-| 1 x 4 | 0.39 s | 12.8x realtime | 1 |
-| **2 x 2** | **0.68 s** | **14.8x realtime** | **2** |
-| 4 x 1 | 1.16 s | 17.3x realtime | 4 |
+Measured in BENCH.md (11 Dec 2026): a 178 s clip on a four-core m8a.xlarge
+went from 20.2 s to 11.5 s, a 10 s clip stayed at 1.1 s, and the text is
+byte-identical. `GET /health` reports `piece_workers`, `threads_per_slot`,
+`piece_window`, `capacity`, `max_seconds` and `default_seconds`.
 
-Two is the default because a short clip still answers in well under a second
-and a second caller no longer waits for the first. Use four for bulk work where
-nothing is watching an individual response, and one if a single clip's latency
-is the only thing that matters.
-
-The model is not copied per slot. One instance in eval mode under `no_grad` has
-no state to mutate, so the slots share it and memory does not change with
-`CONCURRENCY`. `GET /health` reports `capacity`, `threads_per_slot` and whether
-every slot is busy.
+Audio length: `DEFAULT_SECONDS` (180) applies when the caller sends no
+`x-max-seconds`; a caller may ask for more, up to `MAX_SECONDS` (3600).
 
 ## Which machine
 

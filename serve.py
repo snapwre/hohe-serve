@@ -15,8 +15,9 @@ Two endpoints that matter.
 Streaming without pretending. This is a CTC model, so it reads a whole piece of
 audio in one pass rather than generating word by word, and there is no honest
 way to emit a letter at a time. What it does instead is cut the recording at
-its quietest moments into pieces of about ten seconds, transcribe them in
-order, and send the transcript so far after each one. On a short voice note
+its quietest moments into pieces of about ten seconds, transcribe them (several
+at once when cores or a GPU are free), and send the transcript so far each time
+the next piece in order is done. On a short voice note
 that is one piece and the text arrives at once. On a two minute one the text
 grows in front of the person every few seconds, which is what we wanted, and
 because the cuts land in silence rather than mid word, nothing is mangled at
@@ -38,6 +39,8 @@ deserves is a measured question, not a taste one: see deploy/README.md.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import json
 import logging
 import os
@@ -63,7 +66,14 @@ log = logging.getLogger("serve")
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/model")
 SECRET = os.environ.get("ASR_SECRET", "").strip()
-MAX_SECONDS = float(os.environ.get("MAX_SECONDS", "180"))
+#: Two limits on audio length. DEFAULT_SECONDS applies when the caller says
+#: nothing (the bot, the subtitle tool). MAX_SECONDS is the hard ceiling no
+#: header can pass. The metered API checks each customer's own limit (180 s by
+#: default, more for chosen accounts) and sends it as x-max-seconds, so it may
+#: ask for more than the default, never more than the ceiling. Before 11 Dec
+#: 2026 both were 180 and the header could only lower it.
+MAX_SECONDS = float(os.environ.get("MAX_SECONDS", "3600"))
+DEFAULT_SECONDS = min(MAX_SECONDS, float(os.environ.get("DEFAULT_SECONDS", "180")))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(25 * 1024 * 1024)))
 #: About ten seconds a piece. Long enough that the model has context to work
 #: with, short enough that a person watching sees movement.
@@ -103,25 +113,76 @@ ACCEPTED_RATES = {8000, 16000}
 #: GPU, and reading this after the config would be a NameError.
 _device = "cuda" if torch.cuda.is_available() else "cpu"
 
-#: On CPU, two slots is the measured sweet spot (see the table above).
+#: Since 11 Dec 2026 the unit of work on CPU is a PIECE (one ~10 s cut), not a
+#: clip. Before, a slot took a whole clip and ran its pieces one after another,
+#: so a lone three minute clip used half the machine while the other slot sat
+#: idle: 177 s of audio took 58 s on a 4 vCPU box. Now every piece of every
+#: clip goes through one pool of PIECE_WORKERS workers, each with TORCH_THREADS
+#: threads, and a clip keeps up to PIECE_WINDOW pieces in flight. Alone, a long
+#: clip fills every worker. Under load the pool is fair: a clip only asks for
+#: its next piece when one finishes, and the semaphore wakes waiters in order,
+#: so a short clip arriving behind a long one waits for ONE piece, not the
+#: whole recording. Measured in BENCH.md (11 Dec 2026).
 #:
-#: On a GPU the number means something different. There the batcher below is
-#: the real admission control, and a slot only bounds how much decoded audio is
-#: resident, so it is deliberately generous: throttling to two would starve the
-#: batcher of the concurrency it exists to exploit.
-_DEFAULT_CONCURRENCY = 32 if _device == "cuda" else 2
+#: CONCURRENCY is now admission only: how many clips may be decoded and waiting
+#: at once, which bounds memory, not processor. It is generous for that reason.
+#: On a GPU the batcher below is the real admission control, as before.
+_DEFAULT_CONCURRENCY = 32 if _device == "cuda" else 8
 CONCURRENCY = max(1, int(os.environ.get("CONCURRENCY", str(_DEFAULT_CONCURRENCY))))
 
-#: Torch threads per slot, so the slots add up to the cores we actually have.
-#: Without this torch takes every core for every request and two in flight are
-#: slower than two in sequence, which is the trap the old lock avoided by
-#: refusing to try.
+#: Torch threads per piece. Two is the measured compromise on CPU: a single
+#: short clip (one piece) still gets two cores, and a long clip gets all of
+#: them through several workers. Workers x threads = the cores we have.
 _cores = os.cpu_count() or 1
-_split = max(1, _cores // CONCURRENCY) if _device == "cpu" else _cores
-TORCH_THREADS = max(1, int(os.environ.get("TORCH_THREADS", str(_split))))
+TORCH_THREADS = max(1, int(os.environ.get("TORCH_THREADS", str(min(2, _cores) if _device == "cpu" else _cores))))
+PIECE_WORKERS = max(1, int(os.environ.get("PIECE_WORKERS", str(max(1, _cores // TORCH_THREADS)))))
 
 #: Admission, not mutual exclusion. A clip waits here when every slot is busy.
 _slots = asyncio.Semaphore(CONCURRENCY)
+
+class PiecePool:
+    """A semaphore that wakes the most deserving waiter, not the oldest.
+
+    Priority is (pieces the clip still has to do, arrival). Shortest remaining
+    first: a 10 s clip arriving behind a three minute one is served at the very
+    next free worker, and among equal clips the earlier one finishes first
+    rather than all of them finishing together at the end. Plain FIFO measured
+    worse on both (BENCH.md, 11 Dec 2026). A long clip can be delayed by a
+    stream of shorter ones, never the other way round, and the autoscaler adds
+    machines under sustained load.
+    """
+
+    def __init__(self, n: int) -> None:
+        self.free = n
+        self.heap: list = []
+        self.seq = itertools.count()
+
+    async def acquire(self, prio: float = 0) -> None:
+        if self.free > 0 and not self.heap:
+            self.free -= 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self.heap, (prio, next(self.seq), fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            # Handed a worker in the same instant we were cancelled: pass it on.
+            if fut.done() and not fut.cancelled():
+                self.release()
+            raise
+
+    def release(self) -> None:
+        while self.heap:
+            fut = heapq.heappop(self.heap)[2]
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self.free += 1
+
+
+#: The pieces in flight on this machine (CPU path).
+_workers = PiecePool(PIECE_WORKERS)
+_piece_pool = None  # ThreadPoolExecutor, made at startup
 
 #: How many chunks go through the model in ONE forward pass.
 #:
@@ -150,6 +211,11 @@ BATCH_WAIT_MS = float(os.environ.get("BATCH_WAIT_MS", "15"))
 
 #: Set up at startup when BATCH_MAX > 1. None means the direct path.
 _batch_queue: "asyncio.Queue[tuple[np.ndarray, asyncio.Future[str]]] | None" = None
+
+#: How many pieces of ONE clip may be in flight at once. Defaults to the whole
+#: pool (or one full batch when batching), so an idle machine gives a lone clip
+#: everything; the fairness comes from the pool, not from this cap.
+PIECE_WINDOW = max(1, int(os.environ.get("PIECE_WINDOW", str(BATCH_MAX if BATCH_MAX > 1 else PIECE_WORKERS))))
 
 #: Translation. Off unless TRANSLATE_DIR points at a CTranslate2 model folder.
 #: Switching to a GPU later is configuration, not code: TRANSLATE_DEVICE=cuda and
@@ -198,8 +264,8 @@ def load() -> None:
         # torch latches the value into its thread pool and later changes are
         # ignored without saying so.
         torch.set_num_threads(TORCH_THREADS)
-        log.info("%d slot(s) x %d torch thread(s) on %d core(s)",
-                 CONCURRENCY, TORCH_THREADS, _cores)
+        log.info("%d piece worker(s) x %d torch thread(s) on %d core(s), %d clip slot(s), window %d",
+                 PIECE_WORKERS, TORCH_THREADS, _cores, CONCURRENCY, PIECE_WINDOW)
     _proc = AutoProcessor.from_pretrained(MODEL_DIR)
     dtype = torch.float16 if _device == "cuda" else torch.float32
     m = AutoModelForCTC.from_pretrained(MODEL_DIR, torch_dtype=dtype).to(_device).eval()
@@ -558,13 +624,59 @@ async def _batcher() -> None:
                 fut.set_result(text)
 
 
-async def transcribe_piece(audio: np.ndarray) -> str:
+async def on_worker(fn, *args, prio: float = 0):
+    """Run one piece of model work on the shared pool, waiting for a free worker.
+
+    The worker is handed back when the THREAD finishes, not when the caller
+    stops waiting. A client that hangs up mid-clip cancels this coroutine, but a
+    forward pass cannot be interrupted, and releasing early would let the next
+    piece start on cores that are still busy.
+    """
+    await _workers.acquire(prio)
+    loop = asyncio.get_running_loop()
+    try:
+        cf = _piece_pool.submit(fn, *args)
+    except BaseException:
+        _workers.release()
+        raise
+    cf.add_done_callback(lambda _: loop.call_soon_threadsafe(_workers.release))
+    return await asyncio.wrap_future(cf)
+
+
+async def transcribe_piece(audio: np.ndarray, prio: float = 0) -> str:
     """One chunk to text, batched or not depending on the hardware."""
     if _batch_queue is None:
-        return await asyncio.to_thread(run_piece, audio)
+        return await on_worker(run_piece, audio, prio=prio)
     fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     await _batch_queue.put((audio, fut))
     return await fut
+
+
+async def in_order(jobs: list, window: int) -> AsyncIterator[tuple[int, object]]:
+    """Run coroutine factories with up to `window` in flight; yield (i, result)
+    strictly in index order, each as soon as it and everything before it is done.
+
+    Order matters because the partial transcript is a prefix. Unfinished work is
+    cancelled if the caller stops early (client gone, or an error).
+    """
+    n = len(jobs)
+    results: dict[int, object] = {}
+    running: dict[asyncio.Task, int] = {}
+    nxt = emitted = 0
+    try:
+        while emitted < n:
+            while nxt < n and len(running) < window:
+                running[asyncio.ensure_future(jobs[nxt]())] = nxt
+                nxt += 1
+            done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                results[running.pop(t)] = t.result()
+            while emitted in results:
+                yield emitted, results.pop(emitted)
+                emitted += 1
+    finally:
+        for t in running:
+            t.cancel()
 
 
 @torch.inference_mode()
@@ -651,11 +763,26 @@ def align(audio: np.ndarray) -> list[dict]:
     """
     out: list[dict] = []
     for a, b in cut_points(audio):
-        offset = int(a / SR * 1000)
-        for w in align_piece(audio[a:b]):
-            w["startMs"] += offset
-            w["endMs"] += offset
-            out.append(w)
+        out.extend(_shift(align_piece(audio[a:b]), a))
+    return out
+
+
+def _shift(words: list[dict], start_sample: int) -> list[dict]:
+    offset = int(start_sample / SR * 1000)
+    for w in words:
+        w["startMs"] += offset
+        w["endMs"] += offset
+    return words
+
+
+async def align_async(audio: np.ndarray) -> list[dict]:
+    """align(), with the pieces spread over the worker pool like /transcribe."""
+    cuts = cut_points(audio)
+    n = len(cuts)
+    jobs = [lambda a=a, b=b, i=i: on_worker(align_piece, audio[a:b], prio=n - i) for i, (a, b) in enumerate(cuts)]
+    out: list[dict] = []
+    async for i, words in in_order(jobs, PIECE_WORKERS):
+        out.extend(_shift(words, cuts[i][0]))
     return out
 
 
@@ -666,11 +793,17 @@ async def transcribe_stream(audio: np.ndarray, lang: str = langs.DEFAULT) -> Asy
     extra = langs.get(lang) if lang != langs.DEFAULT else None
     cuts = (cut_points(audio, extra.chunk_seconds, extra.chunk_slack, extra.cut_valid) if extra is not None
             else cut_points(audio))
-    for a, b in cuts:
-        # Amharic goes the way it always has (batched on a GPU). Another
-        # language has its own model and decoder, one piece at a time.
-        piece = (await asyncio.to_thread(langs.run_piece, extra, audio[a:b]) if extra is not None
-                 else await transcribe_piece(audio[a:b]))
+    # Amharic goes the way it always has (batched on a GPU). Another language
+    # has its own model and decoder; on CPU both share the worker pool.
+    if extra is not None:
+        jobs = [lambda a=a, b=b, i=i: on_worker(langs.run_piece, extra, audio[a:b], prio=len(cuts) - i)
+                for i, (a, b) in enumerate(cuts)]
+        window = PIECE_WORKERS
+    else:
+        jobs = [lambda a=a, b=b, i=i: transcribe_piece(audio[a:b], prio=len(cuts) - i)
+                for i, (a, b) in enumerate(cuts)]
+        window = PIECE_WINDOW
+    async for _, piece in in_order(jobs, window):
         if piece:
             said.append(piece)
         yield json.dumps({"partial": " ".join(said)}, ensure_ascii=False).encode() + b"\n"
@@ -687,26 +820,26 @@ def check(secret: str | None) -> None:
 def cap_seconds(header: str | None) -> float:
     """The duration limit for this request: the caller's, or ours.
 
-    The metered API keeps its per-request cap in the price list, where it can be
-    changed without a deploy, and sends it here because this is the only place
-    that knows how long a recording is before deciding to transcribe it. The
-    caller can only ever ask for LESS than MAX_SECONDS: a header that could
-    raise the machine's own limit would make MAX_SECONDS advice rather than a
-    limit, and the point of it is to bound what one request can cost us.
+    The metered API keeps its per-request cap in the price list (with a
+    per-customer override), and sends it here because this is the only place
+    that knows how long a recording is before deciding to transcribe it. No
+    header means DEFAULT_SECONDS. A header may ask for more than that, up to
+    MAX_SECONDS and never past it: the ceiling bounds what one request can cost
+    us, and only callers holding the shared secret can send headers at all.
 
     A malformed header is ignored rather than rejected. It arrives from our own
     caller, not from the public, and failing a transcription because a limit
     header was mistyped trades a working request for a pointless error.
     """
     if not header:
-        return MAX_SECONDS
+        return DEFAULT_SECONDS
     try:
         asked = float(header)
     except ValueError:
         log.warning("ignoring unparseable x-max-seconds: %r", header)
-        return MAX_SECONDS
-    if asked <= 0:
-        return MAX_SECONDS
+        return DEFAULT_SECONDS
+    if not asked > 0:  # also catches nan
+        return DEFAULT_SECONDS
     return min(asked, MAX_SECONDS)
 
 
@@ -750,7 +883,8 @@ async def transcribe(audio: UploadFile, x_asr_secret: str | None = Header(defaul
 
 
 @app.post("/words")
-async def words(request: Request, x_asr_secret: str | None = Header(default=None)):
+async def words(request: Request, x_asr_secret: str | None = Header(default=None),
+                x_max_seconds: str | None = Header(default=None)):
     """Audio in, words with timings out. The captioning endpoint.
 
     Takes raw 16 kHz mono signed 16-bit audio as the body, which is what a
@@ -784,14 +918,15 @@ async def words(request: Request, x_asr_secret: str | None = Header(default=None
         samples = decode_audio(raw)
 
     seconds = len(samples) / SR
-    if seconds > MAX_SECONDS:
-        raise HTTPException(422, f"longer than {MAX_SECONDS:.0f} seconds")
+    limit = cap_seconds(x_max_seconds)
+    if seconds > limit:
+        raise HTTPException(422, f"longer than {limit:.0f} seconds")
     if len(samples) < SR * 0.2:
         raise HTTPException(422, "too short to be speech")
 
     started = time.monotonic()
     async with _slots:  # one of CONCURRENCY slots on this machine
-        found = await asyncio.to_thread(align, samples)
+        found = await align_async(samples)
     return {"words": found, "durationMs": int(seconds * 1000),
             "computeMs": int((time.monotonic() - started) * 1000)}
 
@@ -809,6 +944,8 @@ async def health():
     # free slot", which is what it always meant when there was only one.
     return {"ok": True, "device": _device, "busy": _slots.locked(),
             "capacity": CONCURRENCY, "threads_per_slot": TORCH_THREADS,
+            "piece_workers": PIECE_WORKERS, "piece_window": PIECE_WINDOW,
+            "max_seconds": MAX_SECONDS, "default_seconds": DEFAULT_SECONDS,
             "batch_max": BATCH_MAX,
             "model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"),
             "translate": ({"device": TRANSLATE_DEVICE, "compute_type": TRANSLATE_COMPUTE_TYPE,
@@ -823,7 +960,9 @@ async def health():
 
 @app.on_event("startup")
 async def startup() -> None:
-    global _batch_queue
+    global _batch_queue, _piece_pool
+    from concurrent.futures import ThreadPoolExecutor
+    _piece_pool = ThreadPoolExecutor(max_workers=PIECE_WORKERS, thread_name_prefix="piece")
     if BATCH_MAX > 1:
         _batch_queue = asyncio.Queue()
         asyncio.create_task(_batcher())
