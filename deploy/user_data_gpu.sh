@@ -44,6 +44,9 @@ Environment=MODEL_DIR=/model
 Environment=PORT=8080
 Environment=ASR_SECRET=$SECRET
 Environment=BATCH_MAX=@@BATCH_MAX@@
+# Kernels compiled for this GPU on first use are kept on disk, so a restart
+# does not pay the 45 s again (serve.py warms up before /health says yes).
+Environment=CUDA_CACHE_MAXSIZE=4294967296
 ExecStart=$PY /opt/hohe/app/serve.py
 Restart=always
 RestartSec=5

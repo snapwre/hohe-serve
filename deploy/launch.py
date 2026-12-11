@@ -244,7 +244,14 @@ def dlami() -> str:
     got = j("ec2", "describe-images", "--owners", "amazon", "--filters",
             "Name=name,Values=Deep Learning OSS Nvidia Driver AMI GPU PyTorch*Amazon Linux 2023*",
             "Name=state,Values=available")
-    imgs = sorted(got["Images"], key=lambda i: i["CreationDate"])
+    import re
+
+    def version(i: dict) -> tuple:
+        m = re.search(r"PyTorch (\d+)\.(\d+)", i["Name"])
+        return (i["CreationDate"][:10], tuple(int(x) for x in m.groups()) if m else (0, 0))
+    # Newest build date, then the highest PyTorch on that date (several ship
+    # together; 2.13 was the one benchmarked on 11 Dec 2026).
+    imgs = sorted(got["Images"], key=version)
     if not imgs:
         sys.exit("no Deep Learning AMI found")
     print(f"gpu ami: {imgs[-1]['Name']}")

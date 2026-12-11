@@ -250,6 +250,9 @@ _LANG = {"en": "eng_Latn", "am": "amh_Ethi"}
 
 app = FastAPI(title="Hohe ASR")
 _model = None
+#: True once the model has run once. /health waits for it, so the load
+#: balancer never sends a customer to a machine that is still warming up.
+_ready = False
 _proc = None
 _translator = None
 _tr_tok = None
@@ -280,6 +283,24 @@ def load() -> None:
             log.exception("int8 quantisation failed; staying at fp32")
     _model = m
     log.info("model ready on %s in %.1fs", _device, time.time() - t)
+
+
+def warm_up() -> None:
+    """One pass through the model before /health says yes.
+
+    On the T4 the first real request after boot took 45 s (CUDA kernels built
+    on first use) and the second 0.15 s; that first request was a customer's.
+    A batch of two different lengths also warms the padded batch path. Cheap on
+    CPU, so done there too.
+    """
+    global _ready
+    t = time.time()
+    rng = np.random.default_rng(0)
+    run_piece((rng.standard_normal(SR * 10) * 0.05).astype(np.float32))
+    if BATCH_MAX > 1:
+        run_batch([(rng.standard_normal(SR * n) * 0.05).astype(np.float32) for n in (8, 12)])
+    _ready = True
+    log.info("warmed up in %.1fs", time.time() - t)
 
 
 def load_translator() -> None:
@@ -938,7 +959,7 @@ async def health():
     It gives away nothing except that a model is loaded, and the security group
     already means only the bot can reach this port at all.
     """
-    if _model is None:
+    if _model is None or not _ready:
         raise HTTPException(503, "still loading")
     # `busy` is kept for the callers that already read it: it now means "no
     # free slot", which is what it always meant when there was only one.
@@ -969,6 +990,7 @@ async def startup() -> None:
         log.info("batching on: up to %d chunks per pass, %.0f ms wait",
                  BATCH_MAX, BATCH_WAIT_MS)
     await asyncio.to_thread(load)
+    await asyncio.to_thread(warm_up)
     await asyncio.to_thread(load_translator)
     if _translator is not None:
         n = await asyncio.to_thread(lexicon.load)
