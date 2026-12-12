@@ -44,6 +44,7 @@ aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized_en.txt" /opt/hohe/app/romanized
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/lexicon.py" /opt/hohe/app/lexicon.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/langs.py" /opt/hohe/app/langs.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/english.py" /opt/hohe/app/english.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/english_tts.py" /opt/hohe/app/english_tts.py || exit 1
 
 # Speech languages beside Amharic, optional and never fatal: a language that
 # cannot be fetched or built is left out and Amharic serves as before.
@@ -121,6 +122,22 @@ Environment=ENGLISH_THREADS=2"
   fi
 fi
 
+# English text to speech, optional: Kokoro-82M ONNX with misaki G2P, 2 threads. misaki without
+# its extras, because spacy-curated-transformers would pull a newer torch over the pinned one.
+KOKORO_PREFIX=@@KOKORO_PREFIX@@
+KOKORO_ENV=""
+if [ -n "$KOKORO_PREFIX" ]; then
+  mkdir -p /kokoro-model /opt/wheels
+  if aws s3 sync "s3://$BUCKET/$KOKORO_PREFIX" /kokoro-model --only-show-errors \
+     && aws s3 cp "s3://$BUCKET/hohe/wheels/en_core_web_sm-3.8.0-py3-none-any.whl" /opt/wheels/ --only-show-errors \
+     && pip install -q --no-deps "misaki==0.9.4" \
+     && pip install -q "numpy<2" "onnxruntime==1.32.0" "spacy==3.8.21" "addict==2.4.0" "num2words==0.5.14" \
+          "espeakng-loader==0.2.4" "phonemizer-fork==3.3.1" regex /opt/wheels/en_core_web_sm-3.8.0-py3-none-any.whl; then
+    KOKORO_ENV="Environment=KOKORO_DIR=/kokoro-model
+Environment=KOKORO_THREADS=2"
+  fi
+fi
+
 # The secret is read at boot from SSM, so it is never in this file and never on
 # disk in plain form beyond the unit's environment.
 SECRET=$(aws ssm get-parameter --name @@SECRET_PARAM@@ --with-decryption --query Parameter.Value --output text 2>/dev/null || echo "")
@@ -139,6 +156,7 @@ Environment=MKL_NUM_THREADS=@@THREADS@@
 $TRANSLATE_ENV
 $TRANSLIT_ENV
 $ENGLISH_ENV
+$KOKORO_ENV
 Environment="LANG_MODELS=$LANG_MODELS"
 ExecStart=/opt/hohe/bin/python /opt/hohe/app/serve.py
 Restart=always

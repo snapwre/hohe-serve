@@ -24,7 +24,8 @@ because the cuts land in silence rather than mid word, nothing is mangled at
 the seams and no overlap has to be stitched back together.
 
 POST /english (multipart "audio") is English speech for the app interpreter, Parakeet v2 on
-the CPU (english.py), loaded when ENGLISH_DIR is set.
+the CPU (english.py), loaded when ENGLISH_DIR is set. POST /english/speak (JSON text) answers
+with MP3 from Kokoro-82M (english_tts.py), loaded when KOKORO_DIR is set.
 
 A third endpoint translates, with Hohe Translate (NLLB-200 1.3B fine-tune, run
 by CTranslate2). It is optional: set TRANSLATE_DIR to a CTranslate2 model folder
@@ -62,6 +63,7 @@ import langs
 import lexicon
 import mtfix
 import english
+import english_tts
 import romanized
 import sensitive
 
@@ -977,6 +979,34 @@ async def english_asr(audio: UploadFile, x_asr_secret: str | None = Header(defau
             "computeMs": int((time.monotonic() - started) * 1000), "model": english.ENGLISH_MODEL_NAME}
 
 
+@app.post("/english/speak")
+async def english_speak(payload: dict = Body(...), x_asr_secret: str | None = Header(default=None)):
+    """English text to speech for the app interpreter (english_tts.py, Kokoro on the CPU):
+    JSON {"text", "voice"?, "speed"?} -> audio/mpeg (24 kHz mono, 64 kbit/s)."""
+    check(x_asr_secret)
+    if not english_tts.ready():
+        raise HTTPException(503, "english speech is not loaded on this machine")
+    text = str(payload.get("text", "")).strip()
+    if not text:
+        raise HTTPException(422, "no text")
+    if len(text) > 3000:
+        raise HTTPException(413, "too long")
+    speed = float(payload.get("speed", 1.0))
+    if not 0.7 <= speed <= 1.3:
+        raise HTTPException(422, "speed 0.7 to 1.3")
+    started = time.monotonic()
+    audio = await asyncio.to_thread(english_tts.speak, text, payload.get("voice"), speed)
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    mp3 = await asyncio.to_thread(lambda: subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(english_tts.SR), "-ac", "1", "-i", "-",
+         "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "-"],
+        input=pcm, capture_output=True, check=True).stdout)
+    from fastapi.responses import Response
+    return Response(mp3, media_type="audio/mpeg", headers={
+        "x-compute-ms": str(int((time.monotonic() - started) * 1000)),
+        "x-seconds": f"{len(audio) / english_tts.SR:.2f}"})
+
+
 @app.get("/health")
 async def health():
     """Open on purpose: the load balancer asks this and cannot send a header.
@@ -1000,6 +1030,7 @@ async def health():
                           if _translator is not None else None),
             "romanized": romanized.TRANSLIT_MODEL_NAME if romanized.ready() else None,
             "english": english.ENGLISH_MODEL_NAME if english.ready() else None,
+            "english_tts": english_tts.KOKORO_MODEL_NAME if english_tts.ready() else None,
             # Speech languages this machine transcribes, beside Amharic (`model`).
             "languages": {"amh": {"model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"), "decoder": "greedy"},
                           **langs.loaded()}}
@@ -1029,6 +1060,12 @@ async def startup() -> None:
             log.info("english ready (%s, %d threads)", english.ENGLISH_MODEL_NAME, english.ENGLISH_THREADS)
     except Exception:  # noqa: BLE001
         log.exception("english failed to load; /english answers 503")
+    try:
+        if await asyncio.to_thread(english_tts.load):
+            log.info("english speech ready (%s, %d threads)", english_tts.KOKORO_MODEL_NAME,
+                     english_tts.KOKORO_THREADS)
+    except Exception:  # noqa: BLE001
+        log.exception("english speech failed to load; /english/speak answers 503")
     try:
         if await asyncio.to_thread(romanized.load):
             log.info("romanized converter ready (%s, %s)", romanized.TRANSLIT_DEVICE, romanized.TRANSLIT_COMPUTE_TYPE)

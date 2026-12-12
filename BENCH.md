@@ -153,3 +153,24 @@ English model uses no CPU. Worst case, English turns back to back without a paus
 the run, far above real use): Amharic 5 s 604 ms, 12 s 2,046 ms, 30 s 4,806 ms. The group adds
 a machine at 55% CPU. Confidence (mean token probability): English 0.91 to 0.98, Amharic heard
 as English 0 to 0.62, so the interpreter's auto mode picks English at 0.8.
+
+## Kokoro English speech beside it (12 Dec 2026)
+
+Kokoro-82M v1.0 ONNX (fp32, 2 threads, misaki G2P, `english_tts.py`, `POST /english/speak` -> MP3)
+added to the same machine. Memory after boot about 5.7 GB used, 9.6 GB available.
+
+| | before (Parakeet only) | after (Parakeet + Kokoro) |
+|---|---:|---:|
+| Amharic 5 s clip | 492 ms | 408 to 419 ms |
+| Amharic 12 s clip | 1,756 ms | 1,611 to 1,625 ms |
+| Amharic 30 s clip | 2,544 ms | 2,311 to 2,387 ms |
+| English speech, 57 chars (3.8 s audio) | | 619 ms |
+| English speech, 170 chars (10.3 s audio) | | 1,799 ms |
+
+Again two different machines, so no Amharic slowdown at rest is visible. Worst case, Kokoro
+speaking back to back (29 long lines in the run): Amharic 5 s 496 ms, 12 s 1,757 ms, 30 s 6,370 ms.
+
+Names, ear proxy: 30 sentences with 79 Ethiopian names and words (Abebe, Tigist, Hawassa,
+Mekelle, injera, birr ...), each voice heard back by Parakeet; a name counts when a heard word is
+75% similar. Polly generative 59/79 (WER 20.4%), Kokoro plain misaki 52/79 (25.2%), Kokoro with the
+lexicon and Amharic sound rules 62/79 (23.5%).
