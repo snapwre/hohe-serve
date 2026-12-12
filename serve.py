@@ -23,6 +23,9 @@ grows in front of the person every few seconds, which is what we wanted, and
 because the cuts land in silence rather than mid word, nothing is mangled at
 the seams and no overlap has to be stitched back together.
 
+POST /english (multipart "audio") is English speech for the app interpreter, Parakeet v2 on
+the CPU (english.py), loaded when ENGLISH_DIR is set.
+
 A third endpoint translates, with Hohe Translate (NLLB-200 1.3B fine-tune, run
 by CTranslate2). It is optional: set TRANSLATE_DIR to a CTranslate2 model folder
 that holds tokenizer.json, and leave it unset to serve ASR only.
@@ -58,6 +61,7 @@ from fastapi.responses import StreamingResponse
 import langs
 import lexicon
 import mtfix
+import english
 import romanized
 import sensitive
 
@@ -952,6 +956,27 @@ async def words(request: Request, x_asr_secret: str | None = Header(default=None
             "computeMs": int((time.monotonic() - started) * 1000)}
 
 
+@app.post("/english")
+async def english_asr(audio: UploadFile, x_asr_secret: str | None = Header(default=None)):
+    """English speech for the app interpreter (english.py): any format ffmpeg reads, up to 120 s
+    -> {"text", "confidence", "seconds", "computeMs", "model"}."""
+    check(x_asr_secret)
+    if not english.ready():
+        raise HTTPException(503, "english is not loaded on this machine")
+    raw = await audio.read()
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(413, "too big")
+    samples = decode_audio(raw)
+    if len(samples) / SR > 120:
+        raise HTTPException(422, "longer than 120 seconds")
+    if len(samples) < SR * 0.2:
+        raise HTTPException(422, "too short to be speech")
+    started = time.monotonic()
+    out = await asyncio.to_thread(english.transcribe, samples)
+    return {**out, "seconds": round(len(samples) / SR, 2),
+            "computeMs": int((time.monotonic() - started) * 1000), "model": english.ENGLISH_MODEL_NAME}
+
+
 @app.get("/health")
 async def health():
     """Open on purpose: the load balancer asks this and cannot send a header.
@@ -974,6 +999,7 @@ async def health():
                            "lexicon": len(lexicon._AM_EN) + len(lexicon._EN_AM)}
                           if _translator is not None else None),
             "romanized": romanized.TRANSLIT_MODEL_NAME if romanized.ready() else None,
+            "english": english.ENGLISH_MODEL_NAME if english.ready() else None,
             # Speech languages this machine transcribes, beside Amharic (`model`).
             "languages": {"amh": {"model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"), "decoder": "greedy"},
                           **langs.loaded()}}
@@ -998,6 +1024,11 @@ async def startup() -> None:
     # Extra speech languages last, after everything Amharic needs is up, so a
     # slow or failed load never delays or breaks Amharic.
     await asyncio.to_thread(langs.load_all, _device, os.environ.get("INT8", "1") != "0")
+    try:
+        if await asyncio.to_thread(english.load):
+            log.info("english ready (%s, %d threads)", english.ENGLISH_MODEL_NAME, english.ENGLISH_THREADS)
+    except Exception:  # noqa: BLE001
+        log.exception("english failed to load; /english answers 503")
     try:
         if await asyncio.to_thread(romanized.load):
             log.info("romanized converter ready (%s, %s)", romanized.TRANSLIT_DEVICE, romanized.TRANSLIT_COMPUTE_TYPE)

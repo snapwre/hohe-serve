@@ -92,6 +92,8 @@ TRANSLATE_NAME = CFG.get("translate_name", "hohe-translate v0.1")
 #: Optional romanized-Amharic converter (CTranslate2 ByT5), a folder at this prefix in `bucket`.
 TRANSLIT_PREFIX = CFG.get("translit_prefix", "")
 TRANSLIT_NAME = CFG.get("translit_name", "hohe-romanized v0.1")
+#: English speech for the app interpreter (english.py): onnx-asr Parakeet v2 int8 files.
+ENGLISH_PREFIX = CFG.get("english_prefix", "")
 #: Speech languages beside Amharic: a list of {"code", "prefix", "name"}, each a
 #: release folder (weights, decoder.json, lm/) at `prefix` in `bucket`. Pinned
 #: here like the Amharic prefix, so every machine in the group serves the same.
@@ -233,6 +235,7 @@ def user_data() -> str:
                  "@@TRANSLATE_COMPUTE_TYPE@@": TRANSLATE_COMPUTE_TYPE,
                  "@@TRANSLATE_NAME@@": TRANSLATE_NAME,
                  "@@TRANSLIT_PREFIX@@": TRANSLIT_PREFIX, "@@TRANSLIT_NAME@@": TRANSLIT_NAME,
+                 "@@ENGLISH_PREFIX@@": ENGLISH_PREFIX,
                  "@@LANG_SPECS@@": LANG_SPECS}.items():
         t = t.replace(k, v)
     assert "@@" not in t, "unfilled placeholder in user_data.sh"
@@ -345,7 +348,7 @@ def up() -> None:
     # romanized.py reads Amharic typed in Latin letters into Fidel; its English word list beside it.
     # lexicon.py: exact proverb and greeting lookups (data sits in the model folder).
     # langs.py: speech languages beside Amharic (config `languages`).
-    for f in ("romanized.py", "romanized_en.txt", "lexicon.py", "langs.py"):
+    for f in ("romanized.py", "romanized_en.txt", "lexicon.py", "langs.py", "english.py"):
         aws("s3", "cp", str(HERE.parent / f), f"s3://{BUCKET}/{CODE_KEY.rsplit('/', 1)[0]}/{f}")
     # decoders/<code>.json: serving overrides for a language's decoder.json (see langs.py).
     for f in sorted((HERE.parent / "decoders").glob("*.json")):

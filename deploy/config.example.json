@@ -30,5 +30,6 @@
       "prefix": "asr/orm/hohe-asr-oromo/v0.3",
       "name": "hohe-asr-oromo v0.3"
     }
-  ]
+  ],
+  "english_prefix": "hohe/english/parakeet-tdt-0.6b-v2-int8"
 }

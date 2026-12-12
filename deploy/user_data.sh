@@ -43,6 +43,7 @@ aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized.py" /opt/hohe/app/romanized.py 
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/romanized_en.txt" /opt/hohe/app/romanized_en.txt || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/lexicon.py" /opt/hohe/app/lexicon.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/langs.py" /opt/hohe/app/langs.py || exit 1
+aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/english.py" /opt/hohe/app/english.py || exit 1
 
 # Speech languages beside Amharic, optional and never fatal: a language that
 # cannot be fetched or built is left out and Amharic serves as before.
@@ -108,6 +109,18 @@ Environment=\"TRANSLIT_MODEL_NAME=@@TRANSLIT_NAME@@\""
   fi
 fi
 
+# English speech for the app interpreter, optional: Parakeet v2 int8 through onnx-asr, 2 threads.
+ENGLISH_PREFIX=@@ENGLISH_PREFIX@@
+ENGLISH_ENV=""
+if [ -n "$ENGLISH_PREFIX" ]; then
+  mkdir -p /english-model
+  if aws s3 sync "s3://$BUCKET/$ENGLISH_PREFIX" /english-model --only-show-errors \
+     && pip install -q "onnx-asr==0.13.0" "onnxruntime==1.32.0"; then
+    ENGLISH_ENV="Environment=ENGLISH_DIR=/english-model
+Environment=ENGLISH_THREADS=2"
+  fi
+fi
+
 # The secret is read at boot from SSM, so it is never in this file and never on
 # disk in plain form beyond the unit's environment.
 SECRET=$(aws ssm get-parameter --name @@SECRET_PARAM@@ --with-decryption --query Parameter.Value --output text 2>/dev/null || echo "")
@@ -125,6 +138,7 @@ Environment=OMP_NUM_THREADS=@@THREADS@@
 Environment=MKL_NUM_THREADS=@@THREADS@@
 $TRANSLATE_ENV
 $TRANSLIT_ENV
+$ENGLISH_ENV
 Environment="LANG_MODELS=$LANG_MODELS"
 ExecStart=/opt/hohe/bin/python /opt/hohe/app/serve.py
 Restart=always

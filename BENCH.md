@@ -131,3 +131,25 @@ words here and there, not the accuracy.
 GPU spot capacity: on 11 Dec no g4dn.xlarge or g6.xlarge spot was available in
 any eu-central-1 zone; the benchmark boxes ran on-demand. The production GPU
 group is spot only and the CPU group carries all traffic whenever it is empty.
+
+## English beside Amharic (12 Dec 2026)
+
+Parakeet TDT 0.6B v2 int8 (onnx-asr, 2 intra-op threads, `english.py`, `POST /english`) on the
+same m8a.xlarge as Amharic ASR, translation and the romanized converter. Medians of 5 to 7 runs on
+the box itself (localhost, so no network). Memory: 7.3 GB used before, about 5.2 GB used plus
+Parakeet's 1.3 to 1.5 GB after a fresh boot; 10 GB stays available.
+
+| | before | after |
+|---|---:|---:|
+| Amharic 5 s clip | 467 ms | 458 to 464 ms |
+| Amharic 12 s clip | 1,605 ms | 1,716 to 1,812 ms |
+| Amharic 30 s clip | 2,428 ms | 2,586 to 2,653 ms |
+| English 8 s turn | (Transcribe streaming 3 s, batch 10 s) | 242 ms |
+| English 20 s turn | | 605 ms |
+
+The "after" Amharic numbers were taken on the replacement machine, so part of the 5 to 10% on
+the longer clips is the difference between two boxes (the 5 s clip is unchanged); an idle
+English model uses no CPU. Worst case, English turns back to back without a pause (104 in
+the run, far above real use): Amharic 5 s 604 ms, 12 s 2,046 ms, 30 s 4,806 ms. The group adds
+a machine at 55% CPU. Confidence (mean token probability): English 0.91 to 0.98, Amharic heard
+as English 0 to 0.62, so the interpreter's auto mode picks English at 0.8.
