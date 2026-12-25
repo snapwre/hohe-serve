@@ -203,3 +203,11 @@ then `--up` to upload and `--restart` to roll it.
 
 The browser demo later needs a public listener and a certificate. That is an
 addition to this, not a different design.
+
+## A second copy on the chat GPU box (since 25 Dec 2026)
+
+hohelabs-api sends Amharic `/transcribe` first to `hohe-chat-gpu` port 8081, which runs this same `serve.py`
+(copied from `s3://dataset-et-tts-work/hohe/` at setup) with the same `asr/v0.5` weights and ffmpeg, in fp16 on the
+GPU; this CPU group is the fallback when that box is asleep, in maintenance or unhealthy. After `launch.py` uploads a
+changed `serve.py` or helper, run `box.py apply` in `ml/tasks/llm/experiments/2026-11-28-chat-serve-l4/` so the box
+serves the same code. Details: that folder's `serve/asr_setup.sh` and RESULTS.md.
