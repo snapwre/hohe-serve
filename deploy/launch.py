@@ -114,8 +114,10 @@ PORT = int(CFG.get("port", 8080))
 #: BENCH.md: AMD Zen 4/5 parts have four real cores at xlarge where the m6a and
 #: Intel parts have two cores with SMT, and the m8a did a 178 s clip in 11.5 s
 #: against 57 s on the m6a, for about the same spot price. The older types stay
-#: at the end only so the group is never without capacity.
-TYPES = ["m8a.xlarge", "m7a.xlarge", "m6a.xlarge", "m7i.xlarge", "m6i.xlarge"]
+#: at the end only so the group is never without capacity. m7i before m6a: a 10 s clip
+#: takes 1.6 s there against 3.2 s (25 Dec 2026: a spot replacement on 15 Dec had landed
+#: on m6a and app dictation waited 1.5 to 7 s for the recogniser; refreshed onto m8a).
+TYPES = ["m8a.xlarge", "m7a.xlarge", "m7i.xlarge", "m6a.xlarge", "m6i.xlarge"]
 #: One machine is the resting state and what the bot needs. The ceiling exists
 #: for the public demo: a link that does well puts a crowd behind a service that
 #: takes one clip at a time, and the failure is not abuse, it is being slow in
