@@ -254,6 +254,110 @@ _GUARDS = {
 _translate_slot = asyncio.Semaphore(int(os.environ.get("TRANSLATE_CONCURRENCY", "1")))
 _LANG = {"en": "eng_Latn", "am": "amh_Ethi"}
 
+#: Amharic language-model decoding (since 27 Dec 2026, hohe-asr-amharic v0.6).
+#:
+#: A model folder that carries a decoder.json is decoded with pyctcdecode and
+#: the KenLM n-gram it names; a folder without one (v0.5 and older) is decoded
+#: greedily exactly as before, so rolling back is pointing MODEL_DIR at the old
+#: folder. AMH_LM=0 forces greedy on a v0.6 folder too (the acoustic model alone).
+#:
+#: The recipe is the one that scored the release numbers (hohe-ml
+#: tasks/asr/experiments/2026-12-27-asr-where-it-fails, lm.py decode): labels
+#: from vocab.json only (blank "", "|" a space, tags by name, everything else a
+#: placeholder), logits sliced to that many columns, THEN log-softmax, no
+#: unigram list (E15: the list costs Amharic 1.7 WER points), beam 64.
+#: /words (word timings for captions) stays greedy: timings come from frames.
+AMH_LM = os.environ.get("AMH_LM", "1") != "0"
+_amh_dec = None
+_amh_nl = 0
+_amh_beam = 64
+_amh_decoder_info: dict = {"decoder": "greedy"}
+_PLACEHOLDER = re.compile("⁇\\d*")
+
+
+def _amh_model_name() -> str:
+    if os.environ.get("MODEL_NAME"):
+        return os.environ["MODEL_NAME"]
+    try:
+        m = json.load(open(os.path.join(MODEL_DIR, "MANIFEST.json")))
+        return f"{m['name']} {m['version']}"
+    except Exception:  # noqa: BLE001
+        return "hohe-asr v1.0"
+
+
+AMH_MODEL_NAME = _amh_model_name()
+
+
+def load_amh_decoder() -> None:
+    global _amh_dec, _amh_nl, _amh_beam, _amh_decoder_info
+    path = os.path.join(MODEL_DIR, "decoder.json")
+    if not os.path.exists(path):
+        return
+    if not AMH_LM:
+        _amh_decoder_info = {"decoder": "greedy", "note": "AMH_LM=0"}
+        log.info("amharic: decoder.json present but AMH_LM=0, decoding greedily")
+        return
+    cfg = json.load(open(path))
+    if cfg.get("decoder") != "pyctcdecode":
+        raise RuntimeError(f"{path}: unknown decoder {cfg.get('decoder')!r}")
+    from pyctcdecode import build_ctcdecoder
+    t = time.time()
+    vocab = json.load(open(os.path.join(MODEL_DIR, "vocab.json")))
+    pad = vocab["[PAD]"]
+    labels = [f"⁇{i}" for i in range(max(vocab.values()) + 1)]
+    for tok, i in vocab.items():
+        if i == pad:
+            labels[i] = ""
+        elif tok == "|":
+            labels[i] = " "
+        elif len(tok) == 1:
+            labels[i] = tok
+        elif tok.startswith("[") and tok.endswith("]") and tok not in ("[PAD]", "[UNK]"):
+            labels[i] = tok
+    assert len(set(labels)) == len(labels), "labels are not unique"
+    unigrams = None
+    if cfg.get("unigrams"):
+        with open(os.path.join(MODEL_DIR, cfg["unigrams"])) as f:
+            unigrams = [x.strip() for x in f if x.strip()]
+    alpha, beta = float(cfg.get("alpha", 0.5)), float(cfg.get("beta", 1.0))
+    _amh_dec = build_ctcdecoder(labels, os.path.join(MODEL_DIR, cfg["lm"]), unigrams=unigrams, alpha=alpha, beta=beta)
+    _amh_nl = len(labels)
+    _amh_beam = int(cfg.get("beam_width", 64))
+    _amh_decoder_info = {"decoder": "lm", "lm": cfg["lm"], "alpha": alpha, "beta": beta, "beam": _amh_beam,
+                         "unigrams": bool(unigrams)}
+    log.info("amharic: lm decoder %s (alpha %s, beta %s, beam %d) in %.1fs", cfg["lm"], alpha, beta, _amh_beam,
+             time.time() - t)
+
+
+def _amh_clean(text: str) -> str:
+    return " ".join(_PLACEHOLDER.sub("", text).replace("[AMH]", "").split())
+
+
+def amh_logprobs(row: "torch.Tensor") -> np.ndarray:
+    """One piece's logits [frames, vocab] -> what the LM decoder reads."""
+    return torch.log_softmax(row[:, :_amh_nl].float(), -1).cpu().numpy()
+
+
+def amh_decode_lp(lp: np.ndarray) -> str:
+    try:
+        return _amh_clean(_amh_dec.decode(lp, beam_width=_amh_beam))
+    except Exception:  # noqa: BLE001
+        # A decoder fault must never cost the caller the transcript.
+        log.exception("lm decode failed; greedy for this piece")
+        return _amh_clean(_proc.batch_decode(lp.argmax(-1)[None])[0])
+
+
+def _frames(x, logits: "torch.Tensor", i: int) -> int:
+    """Real (unpadded) output frames of row i of a padded batch."""
+    m = x.get("attention_mask") if hasattr(x, "get") else None
+    if m is None:
+        return logits.shape[1]
+    n = int(m[i].sum())
+    if m.shape[1] != logits.shape[1]:
+        n = int(round(n * logits.shape[1] / m.shape[1]))
+    return max(1, min(n, logits.shape[1]))
+
+
 app = FastAPI(title="Hohe ASR")
 _model = None
 #: True once the model has run once. /health waits for it, so the load
@@ -304,7 +408,9 @@ def warm_up() -> None:
     rng = np.random.default_rng(0)
     run_piece((rng.standard_normal(SR * 10) * 0.05).astype(np.float32))
     if BATCH_MAX > 1:
-        run_batch([(rng.standard_normal(SR * n) * 0.05).astype(np.float32) for n in (8, 12)])
+        for out in run_batch([(rng.standard_normal(SR * n) * 0.05).astype(np.float32) for n in (8, 12)]):
+            if isinstance(out, np.ndarray):
+                amh_decode_lp(out)
     _ready = True
     log.info("warmed up in %.1fs", time.time() - t)
 
@@ -580,6 +686,8 @@ def run_piece(audio: np.ndarray) -> str:
     kw = {"attention_mask": x["attention_mask"].to(_device)} if "attention_mask" in x else {}
     dtype = torch.float16 if _device == "cuda" else torch.float32
     logits = _model(x[key].to(_device, dtype), **kw).logits
+    if _amh_dec is not None:
+        return amh_decode_lp(amh_logprobs(logits[0]))
     text = _proc.batch_decode(logits.argmax(-1).cpu().numpy())[0]
     # The model writes a language tag at the start of its output. Nobody wants
     # to read it and every downstream user would have to strip it themselves.
@@ -605,6 +713,10 @@ def run_batch(audios: list[np.ndarray]) -> list[str]:
     kw = {"attention_mask": x["attention_mask"].to(_device)} if "attention_mask" in x else {}
     dtype = torch.float16 if _device == "cuda" else torch.float32
     logits = _model(x[key].to(_device, dtype), **kw).logits
+    if _amh_dec is not None:
+        # Log-probabilities, not text: the beam search runs in the caller's
+        # thread (transcribe_piece), so the batcher is free for the next pass.
+        return [amh_logprobs(logits[i, :_frames(x, logits, i)]) for i in range(len(audios))]
     texts = _proc.batch_decode(logits.argmax(-1).cpu().numpy())
     return [t.replace("[AMH]", "").strip() for t in texts]
 
@@ -676,7 +788,10 @@ async def transcribe_piece(audio: np.ndarray, prio: float = 0) -> str:
         return await on_worker(run_piece, audio, prio=prio)
     fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     await _batch_queue.put((audio, fut))
-    return await fut
+    out = await fut
+    if isinstance(out, np.ndarray):
+        out = await asyncio.to_thread(amh_decode_lp, out)
+    return out
 
 
 async def in_order(jobs: list, window: int) -> AsyncIterator[tuple[int, object]]:
@@ -1023,7 +1138,7 @@ async def health():
             "piece_workers": PIECE_WORKERS, "piece_window": PIECE_WINDOW,
             "max_seconds": MAX_SECONDS, "default_seconds": DEFAULT_SECONDS,
             "batch_max": BATCH_MAX,
-            "model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"),
+            "model": AMH_MODEL_NAME,
             "translate": ({"device": TRANSLATE_DEVICE, "compute_type": TRANSLATE_COMPUTE_TYPE,
                            "model": TRANSLATE_MODEL_NAME,
                            "lexicon": len(lexicon._AM_EN) + len(lexicon._EN_AM)}
@@ -1032,7 +1147,7 @@ async def health():
             "english": english.ENGLISH_MODEL_NAME if english.ready() else None,
             "english_tts": english_tts.KOKORO_MODEL_NAME if english_tts.ready() else None,
             # Speech languages this machine transcribes, beside Amharic (`model`).
-            "languages": {"amh": {"model": os.environ.get("MODEL_NAME", "hohe-asr v1.0"), "decoder": "greedy"},
+            "languages": {"amh": {"model": AMH_MODEL_NAME, **_amh_decoder_info},
                           **langs.loaded()}}
 
 
@@ -1047,6 +1162,13 @@ async def startup() -> None:
         log.info("batching on: up to %d chunks per pass, %.0f ms wait",
                  BATCH_MAX, BATCH_WAIT_MS)
     await asyncio.to_thread(load)
+    try:
+        await asyncio.to_thread(load_amh_decoder)
+    except Exception as exc:  # noqa: BLE001
+        # Amharic must keep answering: greedy on the same acoustic model, and /health says why.
+        global _amh_decoder_info
+        _amh_decoder_info = {"decoder": "greedy", "error": f"lm failed to load: {exc}"[:300]}
+        log.exception("amharic lm decoder failed to load; decoding greedily")
     await asyncio.to_thread(warm_up)
     await asyncio.to_thread(load_translator)
     if _translator is not None:

@@ -36,6 +36,13 @@ for f in model.safetensors config.json preprocessor_config.json tokenizer_config
          vocab.json special_tokens_map.json added_tokens.json; do
   aws s3 cp "s3://$MODEL_BUCKET/$MODEL_PREFIX/$f" /model/ || exit 1
 done
+# Since v0.6 (27 Dec 2026) a release may carry decoder.json + lm/ (KenLM, decoded by
+# pyctcdecode in serve.py) and MANIFEST.json (the name and version /health reports).
+# Older releases have neither and decode greedily.
+aws s3 cp "s3://$MODEL_BUCKET/$MODEL_PREFIX/MANIFEST.json" /model/ --only-show-errors || true
+if aws s3 cp "s3://$MODEL_BUCKET/$MODEL_PREFIX/decoder.json" /model/ --only-show-errors; then
+  aws s3 sync "s3://$MODEL_BUCKET/$MODEL_PREFIX/lm" /model/lm --only-show-errors || exit 1
+fi
 aws s3 cp "s3://$BUCKET/$CODE_KEY" /opt/hohe/app/serve.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/mtfix.py" /opt/hohe/app/mtfix.py || exit 1
 aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/sensitive.py" /opt/hohe/app/sensitive.py || exit 1
@@ -54,7 +61,8 @@ aws s3 cp "s3://$BUCKET/${CODE_KEY%/*}/english_tts.py" /opt/hohe/app/english_tts
 # s3://$BUCKET/hohe/wheels/ for every machine after it.
 LANG_SPECS="@@LANG_SPECS@@"
 LANG_MODELS=""
-if [ -n "$LANG_SPECS" ]; then
+LM_OK=0
+if [ -n "$LANG_SPECS" ] || [ -f /model/decoder.json ]; then
   LM_OK=1
   mkdir -p /opt/wheels
   if aws s3 cp "s3://$BUCKET/hohe/wheels/" /opt/wheels/ --recursive --exclude "*" --include "kenlm-*.whl" --only-show-errors \
@@ -72,6 +80,10 @@ if [ -n "$LANG_SPECS" ]; then
     fi
   fi
   pip install -q "pyctcdecode==0.5.0" || LM_OK=0
+fi
+# Without the LM packages Amharic still answers, greedily (/health says which).
+[ "$LM_OK" = 1 ] || rm -f /model/decoder.json
+if [ -n "$LANG_SPECS" ]; then
   IFS=';' read -ra SPECS <<< "$LANG_SPECS"
   for spec in "${SPECS[@]}"; do
     code="${spec%%=*}"; rest="${spec#*=}"; prefix="${rest%%|*}"; lname="${rest#*|}"
