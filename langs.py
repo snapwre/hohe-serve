@@ -53,6 +53,8 @@ ALIASES = {
     "am": "amh", "amh": "amh", "amharic": "amh", "amarigna": "amh", "amaariffaa": "amh",
     "om": "orm", "orm": "orm", "gaz": "orm", "oromo": "orm", "afaan oromoo": "orm",
     "afan oromo": "orm", "oromiffa": "orm", "oromifa": "orm", "afaan-oromoo": "orm",
+    "afaan oromo": "orm",
+    "ti": "tir", "tir": "tir", "tigrinya": "tir", "tigrigna": "tir", "ትግርኛ": "tir",
 }
 DEFAULT = "amh"
 _PLACEHOLDER = re.compile("⁇\\d+")

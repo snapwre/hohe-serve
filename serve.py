@@ -1013,11 +1013,11 @@ def cap_seconds(header: str | None) -> float:
 
 def pick_language(header: str | None, field: str | None) -> str:
     """`x-language` header or a `language` form field; empty means Amharic.
-    om, orm, oromo and "afaan oromoo" all mean Afaan Oromoo."""
+    om, orm, oromo and "afaan oromoo" all mean Afaan Oromo; ti, tir and tigrinya mean Tigrinya."""
     try:
         lang = langs.normalise(header or field)
     except ValueError as exc:
-        raise HTTPException(422, f"unknown language {str(exc)!r}; use am (Amharic) or om (Afaan Oromoo)")
+        raise HTTPException(422, f"unknown language {str(exc)!r}; use am (Amharic), om (Afaan Oromo) or ti (Tigrinya)")
     if lang != langs.DEFAULT and langs.get(lang) is None:
         raise HTTPException(503, f"{lang} is not loaded on this machine")
     return lang
