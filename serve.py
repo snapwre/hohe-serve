@@ -272,6 +272,14 @@ _amh_dec = None
 _amh_nl = 0
 _amh_beam = 64
 _amh_decoder_info: dict = {"decoder": "greedy"}
+#: Empty-output gate (hohe-asr-amharic v0.7-app, gate g1 of hohe-ml
+#: tasks/asr/experiments/2026-12-27-asr-v07-app score_v07.py): a decoded piece
+#: of 1 or 2 characters is dropped when the greedy text of the same logits is
+#: also 2 characters or fewer, or its mean top-1 probability over non-blank
+#: frames is under 0.9. Noise clips with any output went 59 -> 8 of 112 and no
+#: app score changed. Only when decoder.json says "gate": "g1", so v0.6 and the
+#: phone line decode exactly as before.
+_amh_gate = ""
 _PLACEHOLDER = re.compile("⁇\\d*")
 
 
@@ -289,7 +297,7 @@ AMH_MODEL_NAME = _amh_model_name()
 
 
 def load_amh_decoder() -> None:
-    global _amh_dec, _amh_nl, _amh_beam, _amh_decoder_info
+    global _amh_dec, _amh_nl, _amh_beam, _amh_decoder_info, _amh_gate
     path = os.path.join(MODEL_DIR, "decoder.json")
     if not os.path.exists(path):
         return
@@ -323,8 +331,11 @@ def load_amh_decoder() -> None:
     _amh_dec = build_ctcdecoder(labels, os.path.join(MODEL_DIR, cfg["lm"]), unigrams=unigrams, alpha=alpha, beta=beta)
     _amh_nl = len(labels)
     _amh_beam = int(cfg.get("beam_width", 64))
+    _amh_gate = cfg.get("gate") or ""
+    if _amh_gate not in ("", "g1"):
+        raise RuntimeError(f"{path}: unknown gate {_amh_gate!r}")
     _amh_decoder_info = {"decoder": "lm", "lm": cfg["lm"], "alpha": alpha, "beta": beta, "beam": _amh_beam,
-                         "unigrams": bool(unigrams)}
+                         "unigrams": bool(unigrams), "gate": _amh_gate or None}
     log.info("amharic: lm decoder %s (alpha %s, beta %s, beam %d) in %.1fs", cfg["lm"], alpha, beta, _amh_beam,
              time.time() - t)
 
@@ -338,9 +349,24 @@ def amh_logprobs(row: "torch.Tensor") -> np.ndarray:
     return torch.log_softmax(row[:, :_amh_nl].float(), -1).cpu().numpy()
 
 
+def _amh_gated(text: str, lp: np.ndarray) -> str:
+    """Gate g1 (see _amh_gate). lp is log-softmax, so exp gives probabilities."""
+    n = len(text.replace(" ", ""))
+    if not (0 < n <= 2):
+        return text
+    am = lp.argmax(-1)
+    greedy = _amh_clean(_proc.batch_decode(am[None])[0])
+    if len(greedy.replace(" ", "")) <= 2:
+        return ""
+    nb = am != _proc.tokenizer.pad_token_id
+    mp = float(np.exp(lp.max(-1)[nb]).mean()) if nb.any() else 1.0
+    return "" if mp < 0.9 else text
+
+
 def amh_decode_lp(lp: np.ndarray) -> str:
     try:
-        return _amh_clean(_amh_dec.decode(lp, beam_width=_amh_beam))
+        text = _amh_clean(_amh_dec.decode(lp, beam_width=_amh_beam))
+        return _amh_gated(text, lp) if _amh_gate else text
     except Exception:  # noqa: BLE001
         # A decoder fault must never cost the caller the transcript.
         log.exception("lm decode failed; greedy for this piece")
